@@ -103,3 +103,7 @@ pytest -q
 The tests run the full pipeline against the stub LLM, and the Claude wrapper against a mocked HTTP transport, so they need no credentials and make no billed calls.
 
 Developed and tested on Python 3.15 (Windows) with anthropic 2.17, pandas 3.1, pydantic 2.14, duckdb 2.0, streamlit 1.68 and scikit-learn 1.9; `pyproject.toml` pins those as minimums.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
