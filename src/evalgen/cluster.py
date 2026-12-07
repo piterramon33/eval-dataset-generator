@@ -132,6 +132,11 @@ def select_candidates(db_path: str | Path, limit: int) -> pd.DataFrame:
             WHERE l.log_id NOT IN (SELECT log_id FROM eval_cases)
             """
         ).df()
+        # Prompts that already have a case (any status) also block near-repeats.
+        existing = [
+            set(p.lower().split())
+            for (p,) in con.execute("SELECT prompt FROM eval_cases").fetchall()
+        ]
     if pool.empty or limit <= 0:
         return pool.head(0)
 
@@ -143,10 +148,10 @@ def select_candidates(db_path: str | Path, limit: int) -> pd.DataFrame:
     )
 
     importance = pool.groupby("cluster_id")["importance"].first()
-    picks = []
+    picks = [pool.head(0).assign(_rank=[])]
     for cid, group in pool.groupby("cluster_id"):
         quota = max(1, round(limit * importance[cid] / importance.sum()))
-        seen: list[set[str]] = []
+        seen = list(existing)
         problems = _take_distinct(group[group["problem"]], math.ceil(quota / 2), seen)
         rest = group[~group["log_id"].isin(problems["log_id"])].sort_values("distance")
         chosen = pd.concat([problems, _take_distinct(rest, quota - len(problems), seen)])

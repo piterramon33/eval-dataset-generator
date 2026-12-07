@@ -75,7 +75,7 @@ Prompts are vectorized with TF-IDF and grouped with k-means; `k` is picked by si
 importance = 0.4 x relative volume + 0.4 x negative-feedback rate + 0.2 x error rate
 ```
 
-The eval-set budget (`--limit`) is split across clusters in proportion to importance, with at least one case each. Inside a cluster, half the picks are problem cases (negative feedback or an error) and half are the most typical prompts. Repeated prompts are dropped.
+The eval-set budget (`--limit`) is split across clusters in proportion to importance, with at least one case each. Inside a cluster, half the picks are problem cases (negative feedback or an error) and half are the most typical prompts. Prompts that repeat or nearly repeat another pick or an existing case (word overlap above 0.6) are skipped, so `--limit` is a ceiling: a round can return fewer cases than asked.
 
 ## The regression gate
 
@@ -100,4 +100,6 @@ A case whose model or judge call errored is counted as failed, so an API outage 
 pytest -q
 ```
 
-The tests run the full pipeline against the stub LLM and need no credentials.
+The tests run the full pipeline against the stub LLM, and the Claude wrapper against a mocked HTTP transport, so they need no credentials and make no billed calls.
+
+Developed and tested on Python 3.15 (Windows) with anthropic 2.17, pandas 3.1, pydantic 2.14, duckdb 2.0, streamlit 1.68 and scikit-learn 1.9; `pyproject.toml` pins those as minimums.

@@ -137,9 +137,14 @@ def test_drafts_need_human_approval(db):
     with pytest.raises(ValueError):
         review_case(db, case_id, "approved", "answer", ["", " "])
 
-    # Drafting again never duplicates a log that already has a case.
+    # Drafting again never repeats a log, or a prompt that nearly matches an existing case.
     draft_cases(db, stub_for(db), limit=12)
-    assert load_cases(db)["log_id"].is_unique
+    cases = load_cases(db)
+    assert len(cases) > 12 and cases["log_id"].is_unique
+    words = [set(p.lower().split()) for p in cases["prompt"]]
+    for i, a in enumerate(words):
+        for b in words[i + 1 :]:
+            assert len(a & b) / len(a | b) <= 0.6
 
 
 def test_draft_failures_are_reported_not_stored(db):

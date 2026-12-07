@@ -6,6 +6,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import duckdb
+
 from .db import connect, default_db_path, init_db
 from .llm import DEFAULT_MODEL, LLM, ClaudeLLM, StubLLM
 
@@ -191,10 +193,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    init_db(args.db)
     try:
+        init_db(args.db)
         return args.func(args)
-    except ValueError as exc:
+    except (ValueError, OSError, duckdb.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from typing import Protocol, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .models import DraftedExpectation, JudgeVerdict
 
@@ -81,11 +81,12 @@ class ClaudeLLM:
         draft_model: str = DEFAULT_MODEL,
         judge_model: str = DEFAULT_MODEL,
         effort: str = "medium",
+        client=None,
     ):
         import anthropic
 
         self._anthropic = anthropic
-        self.client = anthropic.Anthropic()
+        self.client = client or anthropic.Anthropic()
         self.draft_model = draft_model
         self.judge_model = judge_model
         self.effort = effort
@@ -107,6 +108,10 @@ class ClaudeLLM:
             raise LLMError(f"API error {exc.status_code}: {exc.message}") from exc
         except a.APIConnectionError as exc:
             raise LLMError("could not reach the Claude API") from exc
+        except ValidationError as exc:
+            # messages.parse validates before returning, so a cut-off or malformed
+            # structured response surfaces here rather than as a stop_reason.
+            raise LLMError("response was not valid structured output (possibly cut off)") from exc
         if response.stop_reason == "max_tokens":
             raise LLMError("response was cut off at max_tokens")
         return response
