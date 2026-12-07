@@ -1,0 +1,203 @@
+"""Command line entry point: one subcommand per pipeline step."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .db import connect, default_db_path, init_db
+from .llm import DEFAULT_MODEL, LLM, ClaudeLLM, StubLLM
+
+
+def _make_llm(args) -> LLM:
+    if args.llm == "claude":
+        return ClaudeLLM(draft_model=args.judge_model, judge_model=args.judge_model)
+    # The stub replays logged responses, so it needs them from the database.
+    with connect(args.db) as con:
+        replay = dict(con.execute("SELECT prompt, response FROM logs WHERE NOT error").fetchall())
+    return StubLLM(replay=replay)
+
+
+def cmd_demo_data(args) -> int:
+    from .sample_data import write_sample_logs
+
+    n = write_sample_logs(args.out, args.n)
+    print(f"wrote {n} synthetic log rows to {args.out}")
+    return 0
+
+
+def cmd_ingest(args) -> int:
+    from .ingest import ingest_file
+
+    report = ingest_file(args.path, args.db, redact_pii=not args.no_redact)
+    print(
+        f"read {report.read} rows: {report.inserted} new, {report.duplicates} already loaded, "
+        f"{len(report.invalid)} invalid"
+    )
+    for row, reason in report.invalid[:10]:
+        print(f"  row {row}: {reason}")
+    if len(report.invalid) > 10:
+        print(f"  ... and {len(report.invalid) - 10} more")
+    return 0
+
+
+def cmd_cluster(args) -> int:
+    from .cluster import cluster_logs
+
+    clusters = cluster_logs(args.db, k=args.k, max_k=args.max_k)
+    print(clusters.round(3).to_string(index=False))
+    return 0
+
+
+def cmd_draft(args) -> int:
+    from .draft import draft_cases
+
+    report = draft_cases(args.db, _make_llm(args), limit=args.limit, workers=args.workers)
+    print(f"drafted {report.drafted} cases; they are waiting for review")
+    for log_id, reason in report.failed:
+        print(f"  failed {log_id}: {reason}")
+    return 1 if report.failed and not report.drafted else 0
+
+
+def cmd_approve(args) -> int:
+    from .draft import approve_all_drafts
+
+    n = approve_all_drafts(args.db)
+    print(f"approved {n} drafts WITHOUT review (demo shortcut; use the Streamlit app for real sets)")
+    return 0
+
+
+def cmd_export(args) -> int:
+    from .draft import export_evalset
+
+    n = export_evalset(args.db, args.out)
+    print(f"exported {n} approved cases to {args.out}")
+    return 0
+
+
+def cmd_score(args) -> int:
+    from .score import list_runs, score_model
+
+    system = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else None
+    run_id = score_model(args.db, _make_llm(args), args.model, system=system, workers=args.workers)
+    run = list_runs(args.db).set_index("run_id").loc[run_id]
+    mean = "n/a" if run.mean_score != run.mean_score else f"{run.mean_score:.2f}"
+    print(
+        f"run {run_id}: {run.n_cases} cases, pass rate {run.pass_rate:.1%}, "
+        f"mean score {mean}, {run.n_errors} errors"
+    )
+    return 0
+
+
+def cmd_runs(args) -> int:
+    from .score import list_runs
+
+    runs = list_runs(args.db)
+    print("no runs yet" if runs.empty else runs.round(3).to_string(index=False))
+    return 0
+
+
+def cmd_compare(args) -> int:
+    from .regress import Thresholds, compare_runs
+    from .score import list_runs
+
+    baseline, candidate = args.baseline, args.candidate
+    if not (baseline and candidate):
+        runs = list_runs(args.db)
+        if len(runs) < 2:
+            print("need two runs to compare", file=sys.stderr)
+            return 2
+        candidate = candidate or runs.iloc[0].run_id
+        baseline = baseline or runs[runs.run_id != candidate].iloc[0].run_id
+    report = compare_runs(
+        args.db,
+        baseline,
+        candidate,
+        Thresholds(
+            case_drop=args.case_drop,
+            cluster_drop=args.cluster_drop,
+            pass_rate_drop=args.pass_rate_drop,
+            max_regressed_cases=args.max_regressed_cases,
+        ),
+    )
+    text = report.to_markdown()
+    print(text)
+    if args.report:
+        Path(args.report).write_text(text, encoding="utf-8")
+    return 1 if report.has_regression else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="evalgen", description=__doc__)
+    parser.add_argument("--db", default=str(default_db_path()), help="DuckDB file (default: %(default)s)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def llm_options(p):
+        p.add_argument("--llm", choices=["stub", "claude"], default="stub",
+                       help="stub runs offline; claude makes billed API calls (default: stub)")
+        p.add_argument("--judge-model", default=DEFAULT_MODEL,
+                       help="Claude model for drafting and judging (default: %(default)s)")
+        p.add_argument("--workers", type=int, default=4, help="parallel LLM calls")
+
+    p = sub.add_parser("demo-data", help="write synthetic sample logs")
+    p.add_argument("--out", default="examples/sample_logs.jsonl")
+    p.add_argument("-n", type=int, default=300)
+    p.set_defaults(func=cmd_demo_data)
+
+    p = sub.add_parser("ingest", help="01 load a JSONL or CSV log file")
+    p.add_argument("path")
+    p.add_argument("--no-redact", action="store_true", help="keep emails and long numbers as-is")
+    p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("cluster", help="02 cluster prompts and rank clusters by importance")
+    p.add_argument("-k", type=int, help="number of clusters (default: chosen by silhouette score)")
+    p.add_argument("--max-k", type=int, default=12)
+    p.set_defaults(func=cmd_cluster)
+
+    p = sub.add_parser("draft", help="03 draft expected outputs for the top cases")
+    p.add_argument("--limit", type=int, default=30, help="how many new cases to draft")
+    llm_options(p)
+    p.set_defaults(func=cmd_draft)
+
+    p = sub.add_parser("approve", help="approve all drafts without review (demo only)")
+    p.add_argument("--all", action="store_true", required=True)
+    p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("export", help="write the approved eval set as JSONL")
+    p.add_argument("--out", default="evalset.jsonl")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("score", help="04 score a model version against the eval set")
+    p.add_argument("--model", required=True, help="model id under test")
+    p.add_argument("--system-file", help="file with the system prompt the model runs with")
+    llm_options(p)
+    p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("runs", help="list scoring runs")
+    p.set_defaults(func=cmd_runs)
+
+    p = sub.add_parser("compare", help="05 flag regressions; exits 1 if the candidate regressed")
+    p.add_argument("--baseline", help="run id (default: the run before the latest)")
+    p.add_argument("--candidate", help="run id (default: the latest run)")
+    p.add_argument("--case-drop", type=int, default=2)
+    p.add_argument("--cluster-drop", type=float, default=0.5)
+    p.add_argument("--pass-rate-drop", type=float, default=0.05)
+    p.add_argument("--max-regressed-cases", type=int, default=0)
+    p.add_argument("--report", help="also write the report to this markdown file")
+    p.set_defaults(func=cmd_compare)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    init_db(args.db)
+    try:
+        return args.func(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

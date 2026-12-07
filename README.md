@@ -1,0 +1,103 @@
+# Automated Eval Dataset Generator
+
+Turn production LLM logs into a reviewed eval set, then use it to catch regressions before a new model version ships.
+
+| Step | What happens | Module |
+|---|---|---|
+| 01 | Pull real prompts and responses from production logs into DuckDB | `evalgen/ingest.py` |
+| 02 | Cluster them and rank the clusters that matter | `evalgen/cluster.py` |
+| 03 | Draft expected outputs with Claude, review each one by hand | `evalgen/draft.py`, `app/streamlit_app.py` |
+| 04 | Score a model version against the approved set | `evalgen/score.py` |
+| 05 | Compare with the baseline run and fail the build on a regression | `evalgen/regress.py` |
+
+**Stack:** Python, Claude API (`anthropic`), Pandas, Pydantic, DuckDB, Streamlit, scikit-learn.
+
+## Quick start (offline, no API key)
+
+The demo uses synthetic logs and a stub LLM, so it runs with no API calls.
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
+pip install -e ".[dev]"
+
+evalgen ingest examples/sample_logs.jsonl     # 01
+evalgen cluster                               # 02
+evalgen draft --limit 30                      # 03 draft
+evalgen approve --all                         # demo shortcut that skips the review
+evalgen score --model stub-v1                 # 04 baseline
+evalgen score --model stub-v2                 # 04 candidate
+evalgen compare                               # 05 exits 1: stub-v2 regressed
+```
+
+`stub-v2` is wired to answer refund questions badly, so the last command prints a regression report and exits with code 1. The stub judge scores by word overlap with the reference; it exercises the pipeline and says nothing about real answer quality.
+
+Review cases in the browser instead of bulk-approving them:
+
+```bash
+streamlit run app/streamlit_app.py
+```
+
+## Using it with Claude
+
+Sign in with `ant auth login`, or set `ANTHROPIC_API_KEY`. Then add `--llm claude`. These commands make billed API calls.
+
+```bash
+evalgen draft --llm claude --limit 30
+streamlit run app/streamlit_app.py                         # approve, edit or reject each draft
+evalgen score --llm claude --model claude-opus-5-5         # baseline
+evalgen score --llm claude --model claude-sonnet-5-5       # candidate
+evalgen compare --report regression_report.md
+```
+
+- `--model` is the version under test. Pass `--system-file prompt.txt` to run it with your production system prompt.
+- `--judge-model` sets the model that drafts and grades (default `claude-opus-5-5`). Keep the judge fixed across the runs you compare.
+- Drafts and verdicts come back as Pydantic models through structured outputs, so nothing is parsed out of free text.
+
+## Log format
+
+JSONL or CSV, one prompt/response pair per row. Only `prompt` and `response` are required.
+
+```json
+{"id": "log_00001", "timestamp": "2026-11-01T00:17:00", "prompt": "...", "response": "...",
+ "model": "prod-assistant-v1", "latency_ms": 812.4, "feedback": -1, "error": false}
+```
+
+Common aliases are accepted (`input`/`output`, `question`/`answer`, `request_id`, `created_at`). `feedback` can be `-1/0/1` or words such as `thumbs_down`. Invalid rows are skipped and reported with their row number, and re-ingesting a file adds no duplicates.
+
+Emails and long digit sequences (phone, card and account numbers) are masked at ingest. This is a basic filter, not a PII guarantee: check what your logs contain before loading them, and keep them out of git (`data/` and `*.duckdb` are ignored).
+
+## How cases are chosen
+
+Prompts are vectorized with TF-IDF and grouped with k-means; `k` is picked by silhouette score unless you pass `-k`. Each cluster gets a score:
+
+```
+importance = 0.4 x relative volume + 0.4 x negative-feedback rate + 0.2 x error rate
+```
+
+The eval-set budget (`--limit`) is split across clusters in proportion to importance, with at least one case each. Inside a cluster, half the picks are problem cases (negative feedback or an error) and half are the most typical prompts. Repeated prompts are dropped.
+
+## The regression gate
+
+`evalgen compare` exits 1 when any of these is true, so it can block a release in CI:
+
+- a case that passed (score 4 or 5) now fails, or its score fell by `--case-drop` (default 2), on more than `--max-regressed-cases` cases (default 0)
+- a cluster's mean score fell by `--cluster-drop` (default 0.5)
+- the overall pass rate fell by more than `--pass-rate-drop` (default 5 points)
+
+A case whose model or judge call errored is counted as failed, so an API outage cannot pass the gate.
+
+## Limitations
+
+- An LLM judge is noisy. A one-point change on one case is not evidence; the defaults only flag larger drops, and you should rerun before blocking a release on a single case.
+- TF-IDF clustering groups prompts by vocabulary, so it separates topics well and paraphrases poorly. Swap in embeddings in `cluster.py` if your traffic needs it.
+- The sample logs are synthetic (a fictional note-taking product).
+- DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
+
+## Development
+
+```bash
+pytest -q
+```
+
+The tests run the full pipeline against the stub LLM and need no credentials.
