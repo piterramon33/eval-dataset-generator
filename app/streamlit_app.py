@@ -69,7 +69,9 @@ with tab_clusters:
             "Importance = 0.4 x relative volume + 0.4 x negative-feedback rate + 0.2 x error "
             "rate. The eval-set budget is spent on clusters in proportion to it."
         )
-        st.bar_chart(clusters, x="label", y="importance", horizontal=True)
+        st.bar_chart(
+            clusters, x="label", y="importance", horizontal=True, sort="-importance"
+        )
         st.dataframe(
             clusters,
             hide_index=True,
