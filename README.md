@@ -1,5 +1,8 @@
 # Automated Eval Dataset Generator
 
+[![tests](https://github.com/piterramon33/eval-dataset-generator/actions/workflows/ci.yml/badge.svg)](https://github.com/piterramon33/eval-dataset-generator/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Turn production LLM logs into a reviewed eval set, then use it to catch regressions before a new model version ships.
 
 | Step | What happens | Module |
@@ -11,6 +14,22 @@ Turn production LLM logs into a reviewed eval set, then use it to catch regressi
 | 05 | Compare with the baseline run and fail the build on a regression | `evalgen/regress.py` |
 
 **Stack:** Python, Claude API (`anthropic`), Pandas, Pydantic, DuckDB, Streamlit, scikit-learn.
+
+## Screenshots
+
+These come from the offline demo below: synthetic logs and the stub LLM.
+
+**Regression gate.** The candidate answers refund questions badly; the gate flags both refund clusters and the 7 cases behind them.
+
+![Runs and regressions tab: pass rate drops from 96.7% to 73.3%, two refund clusters flagged as regressed](docs/images/regressions.jpg)
+
+**Review queue.** Each drafted case sits next to the production prompt and response it came from. Only cases a person approves enter the eval set.
+
+![Review queue tab: production prompt and logged response on the left, editable reference answer and grading criteria on the right](docs/images/review.jpg)
+
+**Clusters ranked by importance.** Volume, negative feedback and error rate decide where the eval-set budget goes.
+
+![Clusters tab: importance bar chart per cluster and a table of size, negative-feedback rate and error rate](docs/images/clusters.jpg)
 
 ## Quick start (offline, no API key)
 
