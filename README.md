@@ -69,7 +69,7 @@ evalgen score --llm claude --model claude-sonnet-5-5       # candidate
 evalgen compare --report regression_report.md
 ```
 
-- `--model` is the version under test. Pass `--system-file prompt.txt` to run it with your production system prompt.
+- `--model` is the version under test. Pass `--system-file prompt.txt` to run it with your production system prompt; [examples/system_prompt.txt](examples/system_prompt.txt) is the one for the sample data.
 - `--judge-model` sets the model that drafts and grades (default `claude-opus-5-5`). Keep the judge fixed across the runs you compare.
 - Drafts and verdicts come back as Pydantic models through structured outputs, so nothing is parsed out of free text.
 
