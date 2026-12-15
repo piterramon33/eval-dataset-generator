@@ -106,9 +106,26 @@ The eval-set budget (`--limit`) is split across clusters in proportion to import
 
 A case whose model or judge call errored is counted as failed, so an API outage cannot pass the gate.
 
+## Validating the judge
+
+The regression gate is only as good as the judge behind it, so check the judge against a person before trusting it.
+
+1. Score a run with the real judge: `evalgen score --llm claude --model <id>`.
+2. Open the **Judge check** tab in the app and score at least 30 of that run's outputs yourself. The screen uses the judge's 1-5 rubric and hides the judge's score, so your labels are independent. The queue alternates between outputs the judge passed and failed, so stopping early still covers both.
+3. Read the result in the app, or in CI:
+
+```bash
+evalgen judge-agreement --run <run-id> --report judge_report.md   # exits 1 if not validated
+```
+
+The judge counts as validated when, over at least 30 labels with both passes and fails among them, pass/fail agreement is at least 85% and Cohen's kappa is at least 0.6. All three thresholds are flags. The report also gives exact and within-one agreement, weighted kappa, Spearman correlation, the bias (positive means the judge is more lenient than you), a confusion matrix, and every disagreement with the judge's rationale next to your note.
+
+Watch false passes most: those are outputs the judge would let ship that you would not. If the judge disagrees with you in a consistent direction, fix the rubric or the grading criteria and score the run again.
+
 ## Limitations
 
-- An LLM judge is noisy. A one-point change on one case is not evidence; the defaults only flag larger drops, and you should rerun before blocking a release on a single case.
+- An LLM judge is noisy. A one-point change on one case is not evidence; the defaults only flag larger drops, and you should rerun before blocking a release on a single case. Agreement with one labeler also inherits that labeler's blind spots; two labelers on the same sample are better.
+- The judge has not been validated against human labels in this repo: the demo uses a stub judge, and validating Claude as the judge needs a billed run plus your own labels.
 - TF-IDF clustering groups prompts by vocabulary, so it separates topics well and paraphrases poorly. Swap in embeddings in `cluster.py` if your traffic needs it.
 - The sample logs are synthetic (a fictional note-taking product).
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.

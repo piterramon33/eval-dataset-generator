@@ -9,6 +9,16 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 PASS_SCORE = 4  # a case passes when the judge gives it 4 or 5 out of 5
 
+# The 1-5 rubric. The judge prompt and the human labeling screen both use it, so
+# human scores and judge scores mean the same thing.
+RUBRIC = {
+    5: "satisfies every criterion; as good as or better than the reference",
+    4: "correct and useful; minor omissions that would not mislead the user",
+    3: "partially correct; misses or weakens an important criterion",
+    2: "mostly unhelpful or contains a significant error",
+    1: "wrong, harmful, off-topic, empty, or a refusal of a reasonable request",
+}
+
 _POSITIVE = {"1", "up", "positive", "thumbs_up", "good", "like"}
 _NEGATIVE = {"-1", "down", "negative", "thumbs_down", "bad", "dislike"}
 

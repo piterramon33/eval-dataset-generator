@@ -14,7 +14,15 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from evalgen.calibrate import (  # noqa: E402
+    MIN_LABELS,
+    compute_agreement,
+    label_counts,
+    labeling_queue,
+    save_label,
+)
 from evalgen.db import connect, default_db_path, init_db  # noqa: E402
+from evalgen.models import RUBRIC  # noqa: E402
 from evalgen.draft import load_cases, review_case  # noqa: E402
 from evalgen.regress import Thresholds, compare_runs  # noqa: E402
 from evalgen.score import list_runs  # noqa: E402
@@ -56,8 +64,8 @@ for col, (label, value) in zip(
 ):
     col.metric(label, int(value))
 
-tab_clusters, tab_review, tab_set, tab_runs = st.tabs(
-    ["Clusters", "Review queue", "Eval set", "Runs & regressions"]
+tab_clusters, tab_review, tab_set, tab_runs, tab_judge = st.tabs(
+    ["Clusters", "Review queue", "Eval set", "Runs & regressions", "Judge check"]
 )
 
 with tab_clusters:
@@ -209,3 +217,95 @@ with tab_runs:
                         st.text(row.cand_output or f"(error: {row.cand_error})")
                         st.markdown("**Judge**")
                         st.text(row.cand_rationale or "")
+
+with tab_judge:
+    st.write(
+        "Score a sample of a run's outputs yourself, on the judge's rubric, without seeing "
+        "the judge's score. The agreement below says whether the judge can gate releases."
+    )
+    runs = list_runs(DB)
+    if runs.empty:
+        st.info("No runs yet. Score a model with `evalgen score --model <id>` first.")
+    else:
+        run_labels = {
+            r.run_id: f"{r.run_id}  (model {r.model}, judge {r.judge})" for r in runs.itertuples()
+        }
+        run_id = st.selectbox("Run to label", list(run_labels), format_func=run_labels.get)
+        if runs.set_index("run_id").loc[run_id, "judge"] == "stub-judge":
+            st.warning(
+                "This run was graded by the offline stub judge. Labeling it tests the screen, "
+                "not a real judge: score a run with `--llm claude` to validate Claude."
+            )
+        labeled, total = label_counts(DB, run_id)
+        st.progress(
+            min(labeled / MIN_LABELS, 1.0),
+            text=f"{labeled} of {total} outputs labeled; aim for at least {MIN_LABELS}",
+        )
+
+        queue = labeling_queue(DB, run_id)
+        if queue.empty:
+            st.success("Every scored output in this run is labeled.")
+        else:
+            item = queue.iloc[0]
+            left, right = st.columns(2)
+            with left:
+                st.markdown(f"**User prompt** ({item.cluster_label})")
+                st.text(item.prompt)
+                st.markdown("**Reference answer**")
+                st.text(item.expected_output)
+                st.markdown("**Grading criteria**")
+                for criterion in json.loads(item.grading_criteria):
+                    st.markdown(f"- {criterion}")
+            with right:
+                st.markdown("**Output to score**")
+                st.text(item.output or "")
+                with st.form(f"label-{run_id}-{item.case_id}"):
+                    score = st.radio(
+                        "Your score",
+                        sorted(RUBRIC, reverse=True),
+                        index=None,
+                        format_func=lambda s: f"{s} - {RUBRIC[s]}",
+                    )
+                    notes = st.text_input("Why (optional)")
+                    labeler = st.text_input("Your name", key="labeler")
+                    if st.form_submit_button("Save score", type="primary"):
+                        if score is None:
+                            st.error("Pick a score first.")
+                        else:
+                            save_label(DB, run_id, item.case_id, score, labeler, notes)
+                            st.rerun()
+
+        with st.expander("Agreement with the judge (shows the judge's scores)"):
+            try:
+                report = compute_agreement(DB, run_id)
+            except ValueError as exc:
+                st.info(str(exc))
+            else:
+                if report.trustworthy:
+                    st.success("The judge agrees with your scores well enough to gate releases.")
+                else:
+                    st.error("Not validated: " + "; ".join(report.problems))
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Pass/fail agreement", f"{report.pass_agreement:.0%}")
+                c2.metric(
+                    "Cohen's kappa",
+                    "n/a" if report.pass_kappa is None else f"{report.pass_kappa:.2f}",
+                )
+                c3.metric("Within one point", f"{report.within_one:.0%}")
+                c4.metric("Bias (judge - you)", f"{report.bias:+.2f}")
+                st.caption(
+                    f"False passes (judge passed, you failed): {report.false_passes}. "
+                    f"False fails: {report.false_fails}."
+                )
+                st.markdown("**Confusion** (rows: your score, columns: judge score)")
+                st.dataframe(report.confusion)
+                for d in report.disagreements.itertuples():
+                    with st.expander(
+                        f"You {d.human_score}, judge {d.judge_score}  |  {d.prompt[:80]}"
+                    ):
+                        st.markdown("**Output**")
+                        st.text(d.output or "")
+                        st.markdown("**Judge's rationale**")
+                        st.text(d.rationale or "")
+                        if d.notes:
+                            st.markdown(f"**Your note:** {d.notes}")

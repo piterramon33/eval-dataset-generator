@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS results (
     error     VARCHAR,
     PRIMARY KEY (run_id, case_id)
 );
+CREATE TABLE IF NOT EXISTS judge_labels (
+    run_id      VARCHAR NOT NULL,
+    case_id     VARCHAR NOT NULL,
+    human_score INTEGER NOT NULL,  -- 1-5, given without seeing the judge's score
+    labeler     VARCHAR NOT NULL DEFAULT '',
+    notes       VARCHAR NOT NULL DEFAULT '',
+    labeled_at  TIMESTAMP NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, case_id)
+);
 """
 
 

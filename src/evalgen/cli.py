@@ -130,6 +130,23 @@ def cmd_compare(args) -> int:
     return 1 if report.has_regression else 0
 
 
+def cmd_judge_agreement(args) -> int:
+    from .calibrate import compute_agreement
+
+    report = compute_agreement(
+        args.db,
+        run_id=args.run,
+        min_labels=args.min_labels,
+        min_pass_agreement=args.min_pass_agreement,
+        min_kappa=args.min_kappa,
+    )
+    text = report.to_markdown()
+    print(text)
+    if args.report:
+        Path(args.report).write_text(text, encoding="utf-8")
+    return 0 if report.trustworthy else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evalgen", description=__doc__)
     parser.add_argument("--db", default=str(default_db_path()), help="DuckDB file (default: %(default)s)")
@@ -188,6 +205,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-regressed-cases", type=int, default=0)
     p.add_argument("--report", help="also write the report to this markdown file")
     p.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser(
+        "judge-agreement",
+        help="compare human labels with the judge; exits 1 if the judge is not validated",
+    )
+    p.add_argument("--run", help="only this run (default: every labeled run)")
+    p.add_argument("--min-labels", type=int, default=30)
+    p.add_argument("--min-pass-agreement", type=float, default=0.85)
+    p.add_argument("--min-kappa", type=float, default=0.6)
+    p.add_argument("--report", help="also write the report to this markdown file")
+    p.set_defaults(func=cmd_judge_agreement)
     return parser
 
 
