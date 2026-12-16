@@ -112,6 +112,7 @@ The regression gate is only as good as the judge behind it, so check the judge a
 
 1. Score a run with the real judge: `evalgen score --llm claude --model <id>`.
 2. Open the **Judge check** tab in the app and score at least 30 of that run's outputs yourself. The screen uses the judge's 1-5 rubric and hides the judge's score, so your labels are independent. The queue alternates between outputs the judge passed and failed, so stopping early still covers both.
+   To label in a spreadsheet instead, write a blind sheet with `evalgen label-sheet --run <run-id> [--run <run-id> ...]`, fill the `your_score` column, and load it with `evalgen import-labels label_sheet.csv --labeler <name>`. Blank scores are skipped, and a bad score stops the import before anything is saved.
 3. Read the result in the app, or in CI:
 
 ```bash
