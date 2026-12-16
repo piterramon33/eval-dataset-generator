@@ -147,6 +147,22 @@ def cmd_judge_agreement(args) -> int:
     return 0 if report.trustworthy else 1
 
 
+def cmd_label_sheet(args) -> int:
+    from .calibrate import export_label_sheet
+
+    n = export_label_sheet(args.db, args.out, args.run)
+    print(f"wrote {n} outputs to {args.out}; fill your_score (1-5), then run: evalgen import-labels {args.out}")
+    return 0
+
+
+def cmd_import_labels(args) -> int:
+    from .calibrate import import_label_sheet
+
+    n = import_label_sheet(args.db, args.path, labeler=args.labeler)
+    print(f"saved {n} labels from {args.path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evalgen", description=__doc__)
     parser.add_argument("--db", default=str(default_db_path()), help="DuckDB file (default: %(default)s)")
@@ -216,6 +232,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-kappa", type=float, default=0.6)
     p.add_argument("--report", help="also write the report to this markdown file")
     p.set_defaults(func=cmd_judge_agreement)
+
+    p = sub.add_parser("label-sheet", help="write a blind CSV of outputs to score in a spreadsheet")
+    p.add_argument("--run", action="append", required=True, help="run id; repeat for several runs")
+    p.add_argument("--out", default="label_sheet.csv")
+    p.set_defaults(func=cmd_label_sheet)
+
+    p = sub.add_parser("import-labels", help="save the scores filled in a label sheet")
+    p.add_argument("path")
+    p.add_argument("--labeler", default="", help="your name, stored with each label")
+    p.set_defaults(func=cmd_import_labels)
     return parser
 
 

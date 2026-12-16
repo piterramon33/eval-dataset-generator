@@ -7,6 +7,8 @@ judge can be trusted to gate releases, and in which direction it errs.
 
 from __future__ import annotations
 
+import io
+import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +75,99 @@ def save_label(
             "VALUES (?, ?, ?, ?, ?)",
             [run_id, case_id, human_score, labeler, notes],
         )
+
+
+SHEET_COLUMNS = [
+    "run_id", "case_id", "topic", "prompt", "reference_answer",
+    "grading_criteria", "output_to_score", "your_score", "notes",
+]
+
+
+def export_label_sheet(db_path: str | Path, out: str | Path, run_ids: list[str]) -> int:
+    """Write the unlabeled outputs of the given runs to a blind CSV for offline labeling.
+
+    Rows alternate between runs and keep each run's queue order, so labeling any
+    top part of the sheet covers every run and both passes and fails. The file
+    uses ';' and a UTF-8 BOM so spreadsheet apps in comma-decimal locales open it
+    in columns. Returns the number of rows written.
+    """
+    queues = []
+    for run_id in run_ids:
+        q = labeling_queue(db_path, run_id)
+        q.insert(0, "run_id", run_id)
+        q["_pos"] = range(len(q))
+        queues.append(q)
+    sheet = pd.concat(queues, ignore_index=True) if queues else pd.DataFrame()
+    if sheet.empty:
+        raise ValueError("nothing to label: every scored output of these runs is already labeled")
+    sheet["_run"] = sheet["run_id"].map({r: i for i, r in enumerate(run_ids)})
+    sheet = sheet.sort_values(["_pos", "_run"])
+    sheet = pd.DataFrame({
+        "run_id": sheet["run_id"],
+        "case_id": sheet["case_id"],
+        "topic": sheet["cluster_label"],
+        "prompt": sheet["prompt"],
+        "reference_answer": sheet["expected_output"],
+        "grading_criteria": sheet["grading_criteria"].map(lambda s: "\n".join(json.loads(s))),
+        "output_to_score": sheet["output"],
+        "your_score": "",
+        "notes": "",
+    })
+    sheet.to_csv(out, sep=";", index=False, encoding="utf-8-sig")
+    return len(sheet)
+
+
+def _read_sheet(path: str | Path) -> pd.DataFrame:
+    raw = Path(path).read_bytes()
+    # Excel saves "CSV UTF-8" with a BOM, and plain "CSV" in the Windows code page.
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")
+    header = text.splitlines()[0] if text else ""
+    sep = ";" if header.count(";") >= header.count(",") else ","
+    return pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False)
+
+
+def import_label_sheet(db_path: str | Path, path: str | Path, labeler: str = "") -> int:
+    """Save the scores filled in a sheet from export_label_sheet; blank scores are skipped.
+
+    Every row is checked before anything is saved, so a typo never leaves half a
+    sheet imported. Returns the number of labels saved.
+    """
+    sheet = _read_sheet(path)
+    missing = {"run_id", "case_id", "your_score"} - set(sheet.columns)
+    if missing:
+        raise ValueError(f"the sheet is missing columns: {', '.join(sorted(missing))}")
+    if "notes" not in sheet.columns:
+        sheet["notes"] = ""
+    labels, bad = [], []
+    for i, row in sheet.iterrows():
+        cell = row["your_score"].strip().replace(",", ".")
+        if not cell:
+            continue
+        try:
+            score = float(cell)
+        except ValueError:
+            score = None
+        if score is None or score != int(score) or int(score) not in range(1, 6):
+            bad.append(f"row {i + 2}: '{row['your_score']}'")
+            continue
+        labels.append((row["run_id"].strip(), row["case_id"].strip(), int(score), row["notes"].strip()))
+    if bad:
+        raise ValueError("scores must be whole numbers from 1 to 5; fix " + "; ".join(bad))
+    if not labels:
+        raise ValueError("no scores filled in: write a 1-5 score in the your_score column")
+    with connect(db_path) as con:
+        scored = set(con.execute(
+            "SELECT run_id, case_id FROM results WHERE score IS NOT NULL"
+        ).fetchall())
+    unknown = [f"{r} / {c}" for r, c, _, _ in labels if (r, c) not in scored]
+    if unknown:
+        raise ValueError("these rows match no scored output: " + "; ".join(unknown[:5]))
+    for run_id, case_id, score, notes in labels:
+        save_label(db_path, run_id, case_id, score, labeler, notes)
+    return len(labels)
 
 
 def label_counts(db_path: str | Path, run_id: str) -> tuple[int, int]:

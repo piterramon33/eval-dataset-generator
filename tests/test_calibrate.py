@@ -163,3 +163,50 @@ def test_cli_exit_codes(db):
     args = ["--db", str(path), "judge-agreement", "--run", run_id]
     assert main(args + ["--min-labels", str(len(scores))]) == 0
     assert main(args + ["--min-labels", str(len(scores) + 1)]) == 1
+
+
+def test_label_sheet_round_trip(db, tmp_path):
+    """Export a blind sheet, fill it like a spreadsheet would, import it back."""
+    import pandas as pd
+
+    from evalgen.calibrate import export_label_sheet, import_label_sheet
+
+    path, run_id = db
+    sheet_path = tmp_path / "sheet.csv"
+    n = export_label_sheet(path, sheet_path, [run_id])
+    assert n == label_counts(path, run_id)[1]
+    raw = sheet_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")  # BOM, so Excel reads UTF-8
+    sheet = pd.read_csv(sheet_path, sep=";", dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    assert "score" not in sheet.columns and "rationale" not in sheet.columns  # blind
+
+    scores = judge_scores(path, run_id)
+    sheet.loc[0, "your_score"] = str(scores[sheet.loc[0, "case_id"]])
+    sheet.loc[1, "your_score"] = "2,0"  # comma decimal from a Spanish-locale Excel
+    sheet.loc[1, "notes"] = "misses the refund window"
+    # Saved the way Excel's plain "CSV" does it in Windows: code page, comma separator.
+    sheet.to_csv(sheet_path, sep=",", index=False, encoding="cp1252")
+    assert import_label_sheet(path, sheet_path, labeler="pat") == 2
+    assert label_counts(path, run_id)[0] == 2
+    with connect(path) as con:
+        assert con.execute(
+            "SELECT human_score, labeler, notes FROM judge_labels WHERE case_id = ?",
+            [sheet.loc[1, "case_id"]],
+        ).fetchall() == [(2, "pat", "misses the refund window")]
+
+
+def test_label_sheet_rejects_bad_scores_without_saving(db, tmp_path):
+    import pandas as pd
+
+    from evalgen.calibrate import export_label_sheet, import_label_sheet
+
+    path, run_id = db
+    sheet_path = tmp_path / "sheet.csv"
+    export_label_sheet(path, sheet_path, [run_id])
+    sheet = pd.read_csv(sheet_path, sep=";", dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    sheet.loc[0, "your_score"] = "4"
+    sheet.loc[1, "your_score"] = "6"
+    sheet.to_csv(sheet_path, sep=";", index=False, encoding="utf-8-sig")
+    with pytest.raises(ValueError, match="row 3"):
+        import_label_sheet(path, sheet_path)
+    assert label_counts(path, run_id)[0] == 0
