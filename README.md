@@ -126,7 +126,7 @@ Watch false passes most: those are outputs the judge would let ship that you wou
 ## Limitations
 
 - An LLM judge is noisy. A one-point change on one case is not evidence; the defaults only flag larger drops, and you should rerun before blocking a release on a single case. Agreement with one labeler also inherits that labeler's blind spots; two labelers on the same sample are better.
-- The judge has not been validated against human labels in this repo: the demo uses a stub judge, and validating Claude as the judge needs a billed run plus your own labels.
+- The judge is not validated. One trial compared Claude Opus 5.5 as the judge with one person's labels on 30 outputs and missed both thresholds: 67% pass/fail agreement and a kappa of 0.32. The labels were not a clean reference either (the labeling rule changed partway, and some labels were revised after seeing the disagreements), so the trial says little about the judge itself. Run your own validation before gating releases on it.
 - TF-IDF clustering groups prompts by vocabulary, so it separates topics well and paraphrases poorly. Swap in embeddings in `cluster.py` if your traffic needs it.
 - The sample logs are synthetic (a fictional note-taking product).
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
