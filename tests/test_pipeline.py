@@ -18,7 +18,7 @@ from evalgen.llm import LLMError, StubLLM
 from evalgen.models import LogRecord
 from evalgen.regress import Thresholds, compare_runs
 from evalgen.sample_data import write_sample_logs
-from evalgen.score import score_model
+from evalgen.score import retry_errors, score_model
 
 
 @pytest.fixture
@@ -231,6 +231,89 @@ def test_thresholds_can_tolerate_some_regressed_cases(evalset):
     assert not compare_runs(evalset, base, cand, lenient).has_regression
 
 
+def _run_row(db, run_id):
+    with connect(db) as con:
+        return con.execute(
+            "SELECT n_cases, n_errors, mean_score, pass_rate FROM runs WHERE run_id = ?", [run_id]
+        ).fetchall()[0]
+
+
+def _results(db, run_id):
+    with connect(db) as con:
+        return con.execute(
+            "SELECT case_id, output, score, passed, error FROM results WHERE run_id = ? ORDER BY case_id",
+            [run_id],
+        ).df()
+
+
+def test_retry_rescores_only_failed_cases_and_matches_a_clean_run(evalset):
+    class Flaky(StubLLM):
+        down = True
+
+        def generate(self, model, prompt, system=None):
+            if self.down and "refund" in prompt.lower():
+                raise LLMError("could not reach the Claude API")
+            return super().generate(model, prompt, system)
+
+    llm = Flaky(replay=stub_for(evalset).replay)
+    run = score_model(evalset, llm, "stub-v1")
+    before = _results(evalset, run)
+    failed = set(before.loc[before.error.notna(), "case_id"])
+    assert failed and _run_row(evalset, run)[1] == len(failed)
+
+    llm.down = False
+    assert retry_errors(evalset, llm, run) == (len(failed), 0)
+
+    after = _results(evalset, run)
+    clean = score_model(evalset, stub_for(evalset), "stub-v1")
+    assert after.error.isna().all()
+    ok = ~before.case_id.isin(failed)
+    # cases that had a score were not touched (compare as records: NaN and None both mean NULL)
+    as_records = lambda df: df.astype(object).where(df.notna(), None).to_dict("records")
+    assert as_records(after[ok]) == as_records(before[ok])
+    n, errors, mean, rate = _run_row(evalset, run)
+    assert (n, errors) == (len(after), 0)
+    assert (mean, rate) == pytest.approx(_run_row(evalset, clean)[2:])
+    assert retry_errors(evalset, llm, run) == (0, 0)
+
+
+def test_retry_after_a_judge_failure_keeps_the_generated_output(evalset):
+    class JudgeDown(StubLLM):
+        down = True
+        generated = 0
+
+        def generate(self, model, prompt, system=None):
+            self.generated += 1
+            return f"answer #{self.generated}: " + super().generate(model, prompt, system)
+
+        def judge(self, prompt, expected_output, criteria, output):
+            if self.down:
+                raise LLMError("API error 529: overloaded")
+            return super().judge(prompt, expected_output, criteria, output)
+
+    llm = JudgeDown(replay=stub_for(evalset).replay)
+    run = score_model(evalset, llm, "stub-v1")
+    before = _results(evalset, run)
+    assert before.error.notna().all() and before.output.notna().all()
+
+    llm.down, calls = False, llm.generated
+    retried, still = retry_errors(evalset, llm, run)
+    after = _results(evalset, run)
+    assert (retried, still) == (len(before), 0) and llm.generated == calls
+    assert after.output.equals(before.output) and after.score.notna().all()
+
+
+def test_retry_refuses_another_judge_or_an_unknown_run(evalset):
+    llm = stub_for(evalset)
+    run = score_model(evalset, llm, "stub-v1")
+    other = StubLLM(replay=llm.replay)
+    other.name = "some-other-judge"
+    with pytest.raises(ValueError, match="same judge"):
+        retry_errors(evalset, other, run)
+    with pytest.raises(ValueError, match="unknown run"):
+        retry_errors(evalset, llm, "no-such-run")
+
+
 def test_cli_demo_flow(tmp_path, capsys):
     from evalgen.cli import main
 
@@ -245,3 +328,7 @@ def test_cli_demo_flow(tmp_path, capsys):
     assert main(["--db", db, "score", "--model", "stub-v2"]) == 0
     assert main(["--db", db, "compare"]) == 1  # regression -> non-zero exit for CI
     assert "REGRESSION" in capsys.readouterr().out
+    with connect(db) as con:
+        run = con.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+    assert main(["--db", db, "retry", "--run", run]) == 0
+    assert "no failed cases" in capsys.readouterr().out

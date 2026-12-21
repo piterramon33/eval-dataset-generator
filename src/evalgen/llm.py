@@ -18,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from .models import RUBRIC, DraftedExpectation, JudgeVerdict
 
 DEFAULT_MODEL = "claude-opus-5-5"
+MAX_RETRIES = 5
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -84,7 +85,9 @@ class ClaudeLLM:
         import anthropic
 
         self._anthropic = anthropic
-        self.client = client or anthropic.Anthropic()
+        # The SDK retries connection errors, 429s and 5xx with backoff; the default of 2
+        # retries lost whole scoring runs to brief network drops, so allow more.
+        self.client = client or anthropic.Anthropic(max_retries=MAX_RETRIES)
         self.draft_model = draft_model
         self.judge_model = judge_model
         self.effort = effort

@@ -92,6 +92,25 @@ def cmd_score(args) -> int:
     return 0
 
 
+def cmd_retry(args) -> int:
+    from .score import list_runs, retry_errors
+
+    system = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else None
+    retried, still_failing = retry_errors(
+        args.db, _make_llm(args), args.run, system=system, workers=args.workers
+    )
+    if not retried:
+        print(f"run {args.run} has no failed cases")
+        return 0
+    run = list_runs(args.db).set_index("run_id").loc[args.run]
+    mean = "n/a" if run.mean_score != run.mean_score else f"{run.mean_score:.2f}"
+    print(
+        f"retried {retried} cases, {still_failing} still failing. run {args.run}: "
+        f"{run.n_cases} cases, pass rate {run.pass_rate:.1%}, mean score {mean}, {run.n_errors} errors"
+    )
+    return 1 if still_failing else 0
+
+
 def cmd_runs(args) -> int:
     from .score import list_runs
 
@@ -208,6 +227,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--system-file", help="file with the system prompt the model runs with")
     llm_options(p)
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("retry", help="score again the cases of a run that failed with an error")
+    p.add_argument("--run", required=True, help="run id")
+    p.add_argument("--system-file", help="the same system prompt file the run was scored with")
+    llm_options(p)
+    p.set_defaults(func=cmd_retry)
 
     p = sub.add_parser("runs", help="list scoring runs")
     p.set_defaults(func=cmd_runs)

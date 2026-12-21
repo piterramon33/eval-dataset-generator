@@ -106,6 +106,14 @@ The eval-set budget (`--limit`) is split across clusters in proportion to import
 
 A case whose model or judge call errored is counted as failed, so an API outage cannot pass the gate.
 
+The Claude client retries dropped connections, rate limits and server errors up to 5 times with backoff. If cases still fail, score only those again instead of paying for the whole run:
+
+```bash
+evalgen retry --run <run-id> --llm claude --system-file <same file as the run>
+```
+
+The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge, which the command checks, and the same system prompt, which it cannot check. It exits 1 if any case still fails.
+
 ## Validating the judge
 
 The regression gate is only as good as the judge behind it, so check the judge against a person before trusting it.

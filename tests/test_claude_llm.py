@@ -6,7 +6,7 @@ import anthropic
 import httpx2
 import pytest
 
-from evalgen.llm import ClaudeLLM, LLMError
+from evalgen.llm import MAX_RETRIES, ClaudeLLM, LLMError
 from evalgen.models import DraftedExpectation, JudgeVerdict
 
 
@@ -104,3 +104,8 @@ def test_api_errors_become_llm_errors(status, error_type, expected):
     llm, _ = make_llm(status, body)
     with pytest.raises(LLMError, match=expected):
         llm.generate("claude-opus-5-5", "question")
+
+
+def test_default_client_retries_more_than_the_sdk_default(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    assert ClaudeLLM().client.max_retries == MAX_RETRIES > 2
