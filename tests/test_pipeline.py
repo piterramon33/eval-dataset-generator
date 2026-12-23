@@ -314,6 +314,73 @@ def test_retry_refuses_another_judge_or_an_unknown_run(evalset):
         retry_errors(evalset, llm, "no-such-run")
 
 
+class ContextJudge(StubLLM):
+    """A stub judge that reads the app context, like ClaudeLLM, and records what it got."""
+
+    reads_context = True
+
+    def __init__(self, replay):
+        super().__init__(replay=replay)
+        self.contexts = []
+
+    def judge(self, prompt, expected_output, criteria, output, context=None):
+        self.contexts.append(context)
+        return super().judge(prompt, expected_output, criteria, output)
+
+
+def _judge_of(db, run_id):
+    with connect(db) as con:
+        return con.execute("SELECT judge FROM runs WHERE run_id = ?", [run_id]).fetchone()[0]
+
+
+def test_judge_reads_the_system_prompt_and_the_run_records_it(evalset):
+    llm = ContextJudge(stub_for(evalset).replay)
+    with_ctx = score_model(evalset, llm, "stub-v1", system="FACTS")
+    assert set(llm.contexts) == {"FACTS"}
+    assert _judge_of(evalset, with_ctx) == "stub-judge + app context"
+
+    llm.contexts.clear()
+    without = score_model(evalset, llm, "stub-v1", system="FACTS", judge_context=False)
+    assert set(llm.contexts) == {None} and _judge_of(evalset, without) == "stub-judge"
+
+    llm.contexts.clear()
+    no_system = score_model(evalset, llm, "stub-v1")
+    assert set(llm.contexts) == {None} and _judge_of(evalset, no_system) == "stub-judge"
+
+    # a judge that ignores context is never labeled as having read it
+    plain = score_model(evalset, stub_for(evalset), "stub-v1", system="FACTS")
+    assert _judge_of(evalset, plain) == "stub-judge"
+
+
+def test_retry_uses_the_context_the_run_was_judged_with(evalset):
+    class Flaky(ContextJudge):
+        down = True
+
+        def generate(self, model, prompt, system=None):
+            if self.down and "refund" in prompt.lower():
+                raise LLMError("could not reach the Claude API")
+            return super().generate(model, prompt, system)
+
+    llm = Flaky(stub_for(evalset).replay)
+    run = score_model(evalset, llm, "stub-v1", system="FACTS")
+    llm.down = False
+    with pytest.raises(ValueError, match="pass its system prompt"):
+        retry_errors(evalset, llm, run)
+
+    llm.contexts.clear()
+    retried, still = retry_errors(evalset, llm, run, system="FACTS")
+    assert retried > 0 and still == 0 and set(llm.contexts) == {"FACTS"}
+
+
+def test_compare_warns_when_the_judges_differ(evalset):
+    base = score_model(evalset, stub_for(evalset), "stub-v1")
+    cand = score_model(evalset, ContextJudge(stub_for(evalset).replay), "stub-v1", system="FACTS")
+    report = compare_runs(evalset, base, cand)
+    assert not report.same_judge and "different judges" in report.to_markdown()
+    same = compare_runs(evalset, base, score_model(evalset, stub_for(evalset), "stub-v1"))
+    assert same.same_judge and "different judges" not in same.to_markdown()
+
+
 def test_cli_demo_flow(tmp_path, capsys):
     from evalgen.cli import main
 

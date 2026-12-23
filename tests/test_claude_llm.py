@@ -6,7 +6,7 @@ import anthropic
 import httpx2
 import pytest
 
-from evalgen.llm import MAX_RETRIES, ClaudeLLM, LLMError
+from evalgen.llm import JUDGE_CONTEXT_RULE, JUDGE_SYSTEM, MAX_RETRIES, ClaudeLLM, LLMError
 from evalgen.models import DraftedExpectation, JudgeVerdict
 
 
@@ -53,6 +53,26 @@ def test_judge_sends_schema_and_effort_and_parses_verdict():
     text = user if isinstance(user, str) else user[0]["text"]
     for part in ("the prompt", "the reference", "- criterion one", "the candidate"):
         assert part in text
+
+
+def _system_text(request) -> str:
+    system = request["system"]
+    return system if isinstance(system, str) else "".join(b["text"] for b in system)
+
+
+def test_judge_reads_the_app_context_only_when_given():
+    verdict = message(json.dumps({"rationale": "ok", "score": 5}))
+    llm, seen = make_llm(200, verdict)
+    llm.judge("p", "e", ["c"], "o")
+    llm.judge("p", "e", ["c"], "o", context="Reset links are valid for 1 hour.")
+    plain, with_context = seen
+
+    assert _system_text(plain) == JUDGE_SYSTEM  # a run without context is judged as before
+    assert "application_context" not in plain["messages"][0]["content"]
+    assert _system_text(with_context) == JUDGE_SYSTEM + JUDGE_CONTEXT_RULE
+    text = with_context["messages"][0]["content"]
+    assert "<application_context>\nReset links are valid for 1 hour.\n</application_context>" in text
+    assert text.index("application_context") < text.index("candidate_output")
 
 
 def test_draft_parses_expectation():

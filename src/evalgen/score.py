@@ -17,14 +17,28 @@ from .llm import LLM, LLMError
 from .models import PASS_SCORE
 
 
+CONTEXT_SUFFIX = " + app context"
+
+
+def judge_label(llm: LLM, context: str | None) -> str:
+    """The judge name stored with a run. A judge that read the application context grades
+    differently from one that did not, so the two get different names and their runs are
+    never mixed up."""
+    return llm.name + CONTEXT_SUFFIX if context else llm.name
+
+
 def score_model(
     db_path: str | Path,
     llm: LLM,
     model: str,
     system: str | None = None,
     workers: int = 4,
+    judge_context: bool = True,
 ) -> str:
     """Run `model` on every approved case, grade each output, store the run. Returns the run id.
+
+    With `judge_context` (the default), the judge also reads `system`, so a fact the model
+    was given is not graded as invented just because the reference leaves it out.
 
     A case whose generation or grading call fails is stored with a NULL score and
     counted as not passed, so an outage can never look like a clean run.
@@ -32,10 +46,14 @@ def score_model(
     cases = load_cases(db_path, "approved")
     if cases.empty:
         raise ValueError("the eval set is empty: approve some cases first")
+    context = system if judge_context and getattr(llm, "reads_context", False) else None
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = pd.DataFrame(
-            list(pool.map(lambda c: _score_case(llm, model, system, c), cases.itertuples(index=False)))
+            list(pool.map(
+                lambda c: _score_case(llm, model, system, c, context=context),
+                cases.itertuples(index=False),
+            ))
         )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -44,7 +62,7 @@ def score_model(
     with connect(db_path) as con:
         con.execute(
             "INSERT INTO runs (run_id, model, judge, n_cases, n_errors) VALUES (?, ?, ?, ?, 0)",
-            [run_id, model, llm.name, len(results)],
+            [run_id, model, judge_label(llm, context), len(results)],
         )
         insert_df(con, "results", results, _RESULT_COLUMNS)
         _refresh_summary(con, run_id)
@@ -63,14 +81,23 @@ def retry_errors(
     The run keeps its id, model and every case that already has a score. A case whose
     output was generated before its judge call failed is only judged again, so the
     output being graded stays the one the run produced. Pass the same system prompt
-    the run was scored with. Returns (cases retried, cases still failing).
+    the run was scored with; if its judge read that prompt as context, so does the retry.
+    Returns (cases retried, cases still failing).
     """
     with connect(db_path) as con:
         run = con.execute("SELECT model, judge FROM runs WHERE run_id = ?", [run_id]).fetchall()
         if not run:
             raise ValueError(f"unknown run: {run_id}")
         model, judge = run[0]
-        if judge != llm.name:
+        if judge == judge_label(llm, "context"):
+            if not system:
+                raise ValueError(
+                    f"run {run_id} was judged with the app context: pass its system prompt"
+                )
+            context = system
+        elif judge == llm.name:
+            context = None
+        else:
             raise ValueError(f"run {run_id} was judged by {judge}, not {llm.name}: use the same judge")
         failed = con.execute(
             "SELECT r.case_id, r.output, e.prompt, e.expected_output, e.grading_criteria "
@@ -84,7 +111,7 @@ def retry_errors(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         retried = pd.DataFrame(
             list(pool.map(
-                lambda c: _score_case(llm, model, system, c, output=_none(c.output)),
+                lambda c: _score_case(llm, model, system, c, output=_none(c.output), context=context),
                 failed.itertuples(index=False),
             ))
         )
@@ -108,19 +135,23 @@ _RESULT_COLUMNS = (
 )
 
 
-def _score_case(llm: LLM, model: str, system: str | None, case, output: str | None = None) -> dict:
+def _score_case(
+    llm: LLM,
+    model: str,
+    system: str | None,
+    case,
+    output: str | None = None,
+    context: str | None = None,
+) -> dict:
     """Generate (unless `output` is given) and judge one case; an LLMError becomes `error`."""
     result = {"case_id": case.case_id, "output": output, "score": None,
               "passed": False, "rationale": None, "error": None}
     try:
         if output is None:
             result["output"] = llm.generate(model, case.prompt, system)
-        verdict = llm.judge(
-            case.prompt,
-            case.expected_output,
-            json.loads(case.grading_criteria),
-            result["output"],
-        )
+        args = (case.prompt, case.expected_output, json.loads(case.grading_criteria), result["output"])
+        # Only pass context when there is some, so a judge written before it existed still works.
+        verdict = llm.judge(*args, context=context) if context else llm.judge(*args)
     except LLMError as exc:
         result["error"] = str(exc)
         return result

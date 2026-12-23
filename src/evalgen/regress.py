@@ -31,6 +31,12 @@ class RegressionReport:
     thresholds: Thresholds
     only_in_baseline: int
     only_in_candidate: int
+    base_judge: str = ""
+    cand_judge: str = ""
+
+    @property
+    def same_judge(self) -> bool:
+        return self.base_judge == self.cand_judge
 
     @property
     def regressed_cases(self) -> pd.DataFrame:
@@ -60,6 +66,15 @@ class RegressionReport:
             f"Baseline `{self.baseline}` vs candidate `{self.candidate}` "
             f"on {len(self.cases)} shared cases.",
             "",
+        ]
+        if not self.same_judge:
+            lines += [
+                f"> **Warning: different judges.** The baseline was judged by `{self.base_judge}` "
+                f"and the candidate by `{self.cand_judge}`, so score changes may come from the "
+                "judge rather than the model. Score the baseline again with the same judge.",
+                "",
+            ]
+        lines += [
             "| | baseline | candidate |",
             "|---|---|---|",
             f"| pass rate | {self.base_pass_rate:.1%} | {self.cand_pass_rate:.1%} |",
@@ -95,9 +110,9 @@ def compare_runs(
 ) -> RegressionReport:
     t = thresholds or Thresholds()
     with connect(db_path) as con:
-        known = {r[0] for r in con.execute("SELECT run_id FROM runs").fetchall()}
+        judges = dict(con.execute("SELECT run_id, judge FROM runs").fetchall())
         for run in (baseline, candidate):
-            if run not in known:
+            if run not in judges:
                 raise ValueError(f"unknown run: {run}")
         cases = con.execute(
             """
@@ -152,4 +167,6 @@ def compare_runs(
         thresholds=t,
         only_in_baseline=counts.get(baseline, 0) - len(cases),
         only_in_candidate=counts.get(candidate, 0) - len(cases),
+        base_judge=judges[baseline],
+        cand_judge=judges[candidate],
     )

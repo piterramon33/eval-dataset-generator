@@ -82,7 +82,10 @@ def cmd_score(args) -> int:
     from .score import list_runs, score_model
 
     system = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else None
-    run_id = score_model(args.db, _make_llm(args), args.model, system=system, workers=args.workers)
+    run_id = score_model(
+        args.db, _make_llm(args), args.model, system=system, workers=args.workers,
+        judge_context=not args.no_judge_context,
+    )
     run = list_runs(args.db).set_index("run_id").loc[run_id]
     mean = "n/a" if run.mean_score != run.mean_score else f"{run.mean_score:.2f}"
     print(
@@ -225,6 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("score", help="04 score a model version against the eval set")
     p.add_argument("--model", required=True, help="model id under test")
     p.add_argument("--system-file", help="file with the system prompt the model runs with")
+    p.add_argument("--no-judge-context", action="store_true",
+                   help="do not show the system prompt to the judge (it does by default)")
     llm_options(p)
     p.set_defaults(func=cmd_score)
 

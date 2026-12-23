@@ -96,6 +96,14 @@ importance = 0.4 x relative volume + 0.4 x negative-feedback rate + 0.2 x error 
 
 The eval-set budget (`--limit`) is split across clusters in proportion to importance, with at least one case each. Inside a cluster, half the picks are problem cases (negative feedback or an error) and half are the most typical prompts. Prompts that repeat or nearly repeat another pick or an existing case (word overlap above 0.6) are skipped, so `--limit` is a ceiling: a round can return fewer cases than asked.
 
+## How a run is judged
+
+For each case, the judge gets the user prompt, the approved reference answer, the case's grading criteria and the model's output, and returns a 1-5 score with a rationale. A score of 4 or 5 passes.
+
+When the run has a system prompt (`--system-file`), the judge reads it too, as the application context. Without it, a correct fact the model was given but the reference leaves out looks invented: in one run the judge docked an answer for saying a reset link lasts 1 hour, which the system prompt states. Pass `--no-judge-context` to judge without it.
+
+A run judged with the context is stored with the judge name `<model> + app context`, so it is never mistaken for one judged without it. `evalgen compare` warns when the two runs had different judges, because the score changes may then come from the judge rather than the model: score the baseline again with the same judge before trusting the gate.
+
 ## The regression gate
 
 `evalgen compare` exits 1 when any of these is true, so it can block a release in CI:
@@ -112,7 +120,7 @@ The Claude client retries dropped connections, rate limits and server errors up 
 evalgen retry --run <run-id> --llm claude --system-file <same file as the run>
 ```
 
-The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge, which the command checks, and the same system prompt, which it cannot check. It exits 1 if any case still fails.
+The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge, which the command checks, and the same system prompt, which it cannot check yet. If the run's judge read the context, the retry does too, and it refuses to run without the system prompt. It exits 1 if any case still fails.
 
 ## Validating the judge
 
@@ -138,6 +146,9 @@ Watch false passes most: those are outputs the judge would let ship that you wou
 - TF-IDF clustering groups prompts by vocabulary, so it separates topics well and paraphrases poorly. Swap in embeddings in `cluster.py` if your traffic needs it.
 - The sample logs are synthetic (a fictional note-taking product).
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
+- On a small set, one case moves the pass rate by more than the default 5-point threshold, so a single noisy case can block a release.
+
+[ROADMAP.md](ROADMAP.md) lists the planned fixes for these, with what to change and how to know each is done: recording the system prompt and token cost of each run, a regression gate that accounts for the size of the set, and scoring through the Message Batches API.
 
 ## Development
 
