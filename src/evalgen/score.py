@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -18,6 +19,23 @@ from .models import PASS_SCORE
 
 
 CONTEXT_SUFFIX = " + app context"
+
+
+def system_fingerprint(system: str | None) -> str:
+    """SHA-256 of the system prompt, or '' for none. Stored with each run so a retry can
+    check it is given the same prompt the run was scored with."""
+    return hashlib.sha256(system.encode("utf-8")).hexdigest() if system else ""
+
+
+def _usage(llm: LLM) -> tuple[int, int] | None:
+    usage = getattr(llm, "usage", None)
+    return usage() if usage else None
+
+
+def _spent(before, after) -> tuple[int | None, int | None]:
+    if before is None or after is None:
+        return None, None
+    return after[0] - before[0], after[1] - before[1]
 
 
 def judge_label(llm: LLM, context: str | None) -> str:
@@ -48,6 +66,7 @@ def score_model(
         raise ValueError("the eval set is empty: approve some cases first")
     context = system if judge_context and getattr(llm, "reads_context", False) else None
 
+    before = _usage(llm)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = pd.DataFrame(
             list(pool.map(
@@ -55,14 +74,17 @@ def score_model(
                 cases.itertuples(index=False),
             ))
         )
+    tokens_in, tokens_out = _spent(before, _usage(llm))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"{re.sub(r'[^A-Za-z0-9._-]+', '-', model)}-{stamp}-{uuid.uuid4().hex[:4]}"
     results.insert(0, "run_id", run_id)
     with connect(db_path) as con:
         con.execute(
-            "INSERT INTO runs (run_id, model, judge, n_cases, n_errors) VALUES (?, ?, ?, ?, 0)",
-            [run_id, model, judge_label(llm, context), len(results)],
+            "INSERT INTO runs (run_id, model, judge, n_cases, n_errors, system_sha256, "
+            "input_tokens, output_tokens) VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+            [run_id, model, judge_label(llm, context), len(results),
+             system_fingerprint(system), tokens_in, tokens_out],
         )
         insert_df(con, "results", results, _RESULT_COLUMNS)
         _refresh_summary(con, run_id)
@@ -85,10 +107,21 @@ def retry_errors(
     Returns (cases retried, cases still failing).
     """
     with connect(db_path) as con:
-        run = con.execute("SELECT model, judge FROM runs WHERE run_id = ?", [run_id]).fetchall()
+        run = con.execute(
+            "SELECT model, judge, system_sha256 FROM runs WHERE run_id = ?", [run_id]
+        ).fetchall()
         if not run:
             raise ValueError(f"unknown run: {run_id}")
-        model, judge = run[0]
+        model, judge, run_sha = run[0]
+        # NULL: the run predates the fingerprint, so there is nothing to check against.
+        if run_sha is not None and system_fingerprint(system) != run_sha:
+            if run_sha == "":
+                why = "without a system prompt: do not pass one"
+            elif not system:
+                why = "with a system prompt: pass its system prompt (--system-file)"
+            else:
+                why = "with a different system prompt: pass the same --system-file as the run"
+            raise ValueError(f"run {run_id} was scored {why}")
         if judge == judge_label(llm, "context"):
             if not system:
                 raise ValueError(
@@ -108,6 +141,7 @@ def retry_errors(
     if failed.empty:
         return 0, 0
 
+    before = _usage(llm)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         retried = pd.DataFrame(
             list(pool.map(
@@ -115,8 +149,16 @@ def retry_errors(
                 failed.itertuples(index=False),
             ))
         )
+    tokens_in, tokens_out = _spent(before, _usage(llm))
 
     with connect(db_path) as con:
+        # Add the retry's tokens. A run with no recorded tokens stays NULL (NULL + n is NULL),
+        # so a total is never shown that covers only part of the run.
+        con.execute(
+            "UPDATE runs SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? "
+            "WHERE run_id = ?",
+            [tokens_in, tokens_out, run_id],
+        )
         for r in retried.itertuples(index=False):
             score = _none(r.score)
             con.execute(

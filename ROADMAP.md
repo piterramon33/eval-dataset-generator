@@ -4,34 +4,16 @@ Planned improvements, in the order they are meant to be built. Each one comes fr
 seen while running the tool, not from a wish list. Each entry says what to change, where, and
 how to know it is done, so it can be picked up without the history behind it.
 
-Done so far: the judge reads the application context (see "How a run is judged" in the README),
-and failed cases can be retried in place (`evalgen retry`).
+Done so far:
 
-## 1. Record the system prompt and the cost of each run
+- The judge reads the application context (see "How a run is judged" in the README).
+- Failed cases can be retried in place (`evalgen retry`).
+- Each run stores a SHA-256 of its system prompt and the tokens it was billed. `retry` refuses a
+  different system prompt, and adds its own tokens to the run's totals. Tokens are model and
+  judge together; splitting them by role, or showing dollars from a price list kept current,
+  are possible follow-ups if a cost per role turns out to matter.
 
-**Why.** `evalgen retry` cannot check that it is given the same system prompt the run was scored
-with, so a wrong file silently mixes two configurations in one run. Costs quoted so far were
-estimates, because no token counts are stored.
-
-**What to change.**
-
-- `db.py`: add to `runs` a `system_sha256 VARCHAR` (NULL when there is no system prompt) and
-  `input_tokens`, `output_tokens` (BIGINT, judge and model together, or split into four columns
-  if the cost per role matters). Add them with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` so
-  existing databases keep working; old runs keep NULL.
-- `llm.py`: `ClaudeLLM._call` already sees every response; read `response.usage` there and add it
-  to a thread-safe counter on the instance (scoring runs in a thread pool). `StubLLM` counts 0.
-- `score.py`: store the hash and the token totals in `score_model`; in `retry_errors`, refuse a
-  system prompt whose hash differs from the run's (when the run has one), and add the retry's
-  tokens to the run's totals.
-- `cli.py`: print the tokens in the `score` and `retry` summaries. Show a dollar figure only if
-  the prices come from a source that is kept current; otherwise show tokens and let people
-  price them.
-
-**Done when.** A retry with a different system prompt file exits 2 with a clear message, `evalgen
-runs` shows tokens per run, and tests cover both with the stub and the mocked HTTP transport.
-
-## 2. A regression gate that accounts for the size of the set
+## 1. A regression gate that accounts for the size of the set
 
 **Why.** With 18 cases, one case is 5.6 points of pass rate, more than the default
 `--pass-rate-drop` of 5 points, so a single noisy case blocks a release. The case-level rule
@@ -53,7 +35,7 @@ runs` shows tokens per run, and tests cover both with the stub and the mocked HT
 **Done when.** On the stub data, a single flipped case is reported but does not fail the gate
 with `--min-significance`, a broad regression still does, and the default behavior is unchanged.
 
-## 3. Score runs with the Message Batches API
+## 2. Score runs with the Message Batches API
 
 **Why.** Two of the scoring runs lost a third to a half of their cases to dropped connections.
 The Message Batches API is processed server side and polled for results, so a dropped

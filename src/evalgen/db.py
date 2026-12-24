@@ -76,6 +76,13 @@ CREATE TABLE IF NOT EXISTS judge_labels (
     labeled_at  TIMESTAMP NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, case_id)
 );
+-- Added after the first release; ADD COLUMN IF NOT EXISTS upgrades older databases in place.
+-- system_sha256: SHA-256 of the system prompt, '' for a run without one, NULL for runs
+-- created before this column existed (unknown). Tokens are model and judge together;
+-- input counts cache reads and writes too. NULL means not recorded.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS system_sha256 VARCHAR;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS input_tokens BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS output_tokens BIGINT;
 """
 
 

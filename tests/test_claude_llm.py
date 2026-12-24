@@ -126,6 +126,21 @@ def test_api_errors_become_llm_errors(status, error_type, expected):
         llm.generate("claude-opus-5-5", "question")
 
 
+def test_usage_counts_every_billed_call_including_cache_and_refusals():
+    body = message("hello")
+    body["usage"] = {"input_tokens": 7, "output_tokens": 3,
+                     "cache_creation_input_tokens": 100, "cache_read_input_tokens": 20}
+    llm, _ = make_llm(200, body)
+    assert llm.usage() == (0, 0)
+    llm.generate("claude-haiku-5-5", "q")
+    llm.generate("claude-haiku-5-5", "q")
+    assert llm.usage() == (254, 6)
+
+    refused, _ = make_llm(200, message(None, stop_reason="refusal"))
+    refused.generate("claude-haiku-5-5", "q")  # a refusal is still billed
+    assert refused.usage() == (10, 10)
+
+
 def test_default_client_retries_more_than_the_sdk_default(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     assert ClaudeLLM().client.max_retries == MAX_RETRIES > 2

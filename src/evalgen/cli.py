@@ -90,9 +90,17 @@ def cmd_score(args) -> int:
     mean = "n/a" if run.mean_score != run.mean_score else f"{run.mean_score:.2f}"
     print(
         f"run {run_id}: {run.n_cases} cases, pass rate {run.pass_rate:.1%}, "
-        f"mean score {mean}, {run.n_errors} errors"
+        f"mean score {mean}, {run.n_errors} errors{_tokens(run)}"
     )
     return 0
+
+
+def _tokens(run) -> str:
+    """', N input / M output tokens' for a run that recorded them, else ''."""
+    tin, tout = run.get("input_tokens"), run.get("output_tokens")
+    if tin is None or tout is None or tin != tin or tout != tout:  # missing or NaN
+        return ""
+    return f", {int(tin):,} input / {int(tout):,} output tokens"
 
 
 def cmd_retry(args) -> int:
@@ -110,6 +118,7 @@ def cmd_retry(args) -> int:
     print(
         f"retried {retried} cases, {still_failing} still failing. run {args.run}: "
         f"{run.n_cases} cases, pass rate {run.pass_rate:.1%}, mean score {mean}, {run.n_errors} errors"
+        f"{_tokens(run)}"
     )
     return 1 if still_failing else 0
 

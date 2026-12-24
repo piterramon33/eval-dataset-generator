@@ -11,6 +11,7 @@ by the tests and the demo, so the whole pipeline runs with no API calls.
 from __future__ import annotations
 
 import re
+import threading
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -30,6 +31,8 @@ class LLMError(RuntimeError):
 class LLM(Protocol):
     name: str
     reads_context: bool  # whether judge() uses the application context it is given
+
+    def usage(self) -> tuple[int, int]: ...  # (input, output) tokens billed so far
 
     def draft_expectation(self, prompt: str, observed_response: str) -> DraftedExpectation: ...
 
@@ -109,11 +112,36 @@ class ClaudeLLM:
         self.judge_model = judge_model
         self.effort = effort
         self.name = judge_model
+        # Running totals over every call, so a caller can diff them around a run.
+        # Calls come from a thread pool, hence the lock.
+        self._usage_lock = threading.Lock()
+        self._input_tokens = 0
+        self._output_tokens = 0
+
+    def usage(self) -> tuple[int, int]:
+        """(input tokens, output tokens) billed so far by this client, all calls together.
+        Input includes prompt-cache reads and writes."""
+        with self._usage_lock:
+            return self._input_tokens, self._output_tokens
+
+    def _count(self, response) -> None:
+        u = getattr(response, "usage", None)
+        if u is None:
+            return
+        tokens_in = sum(
+            getattr(u, field, None) or 0
+            for field in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        with self._usage_lock:
+            self._input_tokens += tokens_in
+            self._output_tokens += getattr(u, "output_tokens", None) or 0
 
     def _call(self, fn, **kwargs):
         a = self._anthropic
         try:
             response = fn(**kwargs)
+            # Count before any check: a refused or cut-off response is billed too.
+            self._count(response)
         except a.AuthenticationError as exc:
             raise LLMError(
                 "authentication failed: run `ant auth login` or set ANTHROPIC_API_KEY"
@@ -225,6 +253,9 @@ class StubLLM:
         return self.replay.get(prompt, f"I don't have information about: {prompt}")
 
     reads_context = False  # word overlap ignores the application context
+
+    def usage(self) -> tuple[int, int]:
+        return 0, 0  # no API calls
 
     def judge(
         self,

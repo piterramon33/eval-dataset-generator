@@ -72,6 +72,7 @@ evalgen compare --report regression_report.md
 - `--model` is the version under test. Pass `--system-file prompt.txt` to run it with your production system prompt; [examples/system_prompt.txt](examples/system_prompt.txt) is the one for the sample data.
 - `--judge-model` sets the model that drafts and grades (default `claude-opus-5-5`). Keep the judge fixed across the runs you compare.
 - Drafts and verdicts come back as Pydantic models through structured outputs, so nothing is parsed out of free text.
+- Each run records the tokens it was billed, model and judge together, and `score`, `retry` and `evalgen runs` show them. Input counts prompt-cache reads and writes too. Prices change, so the tool reports tokens rather than dollars: multiply by the current prices for the two models. Runs scored before this was added show no tokens.
 
 ## Log format
 
@@ -120,7 +121,7 @@ The Claude client retries dropped connections, rate limits and server errors up 
 evalgen retry --run <run-id> --llm claude --system-file <same file as the run>
 ```
 
-The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge, which the command checks, and the same system prompt, which it cannot check yet. If the run's judge read the context, the retry does too, and it refuses to run without the system prompt. It exits 1 if any case still fails.
+The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge and the same system prompt; the command checks both, the prompt against a SHA-256 stored with the run, and refuses a mismatch. If the run's judge read the context, the retry does too. Runs scored before the fingerprint existed have none, so their prompt cannot be checked. It exits 1 if any case still fails.
 
 ## Validating the judge
 
@@ -148,7 +149,7 @@ Watch false passes most: those are outputs the judge would let ship that you wou
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
 - On a small set, one case moves the pass rate by more than the default 5-point threshold, so a single noisy case can block a release.
 
-[ROADMAP.md](ROADMAP.md) lists the planned fixes for these, with what to change and how to know each is done: recording the system prompt and token cost of each run, a regression gate that accounts for the size of the set, and scoring through the Message Batches API.
+[ROADMAP.md](ROADMAP.md) lists the planned fixes for these, with what to change and how to know each is done: a regression gate that accounts for the size of the set, and scoring through the Message Batches API.
 
 ## Development
 

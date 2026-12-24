@@ -381,6 +381,120 @@ def test_compare_warns_when_the_judges_differ(evalset):
     assert same.same_judge and "different judges" not in same.to_markdown()
 
 
+class CountingStub(StubLLM):
+    """A stub that bills 5 input and 2 output tokens per call, like a real client would."""
+
+    def __init__(self, replay):
+        super().__init__(replay=replay)
+        self.calls = 0
+
+    def usage(self):
+        return 5 * self.calls, 2 * self.calls
+
+    def generate(self, model, prompt, system=None):
+        self.calls += 1
+        return super().generate(model, prompt, system)
+
+    def judge(self, prompt, expected_output, criteria, output, context=None):
+        self.calls += 1
+        return super().judge(prompt, expected_output, criteria, output)
+
+
+def _run_meta(db, run_id):
+    with connect(db) as con:
+        return con.execute(
+            "SELECT system_sha256, input_tokens, output_tokens FROM runs WHERE run_id = ?", [run_id]
+        ).fetchall()[0]
+
+
+def test_runs_record_the_system_prompt_fingerprint_and_tokens(evalset):
+    from evalgen.score import system_fingerprint
+
+    llm = CountingStub(stub_for(evalset).replay)
+    n = len(load_cases(evalset, "approved"))
+    run = score_model(evalset, llm, "stub-v1", system="FACTS")
+    assert _run_meta(evalset, run) == (system_fingerprint("FACTS"), 5 * 2 * n, 2 * 2 * n)
+    assert len(system_fingerprint("FACTS")) == 64 and system_fingerprint(None) == ""
+
+    plain = score_model(evalset, stub_for(evalset), "stub-v1")
+    assert _run_meta(evalset, plain) == ("", 0, 0)
+
+
+def test_retry_checks_the_system_prompt_and_adds_its_tokens(evalset):
+    class Flaky(CountingStub):
+        down = True
+
+        def generate(self, model, prompt, system=None):
+            if self.down and "refund" in prompt.lower():
+                raise LLMError("could not reach the Claude API")
+            return super().generate(model, prompt, system)
+
+    llm = Flaky(stub_for(evalset).replay)
+    run = score_model(evalset, llm, "stub-v1", system="FACTS")
+    _, tin, tout = _run_meta(evalset, run)
+    llm.down = False
+
+    with pytest.raises(ValueError, match="different system prompt"):
+        retry_errors(evalset, llm, run, system="OTHER FACTS")
+    with pytest.raises(ValueError, match="pass its system prompt"):
+        retry_errors(evalset, llm, run)
+
+    before = llm.calls
+    retried, still = retry_errors(evalset, llm, run, system="FACTS")
+    spent = llm.calls - before
+    assert retried > 0 and still == 0 and spent == 2 * retried
+    assert _run_meta(evalset, run)[1:] == (tin + 5 * spent, tout + 2 * spent)
+
+    no_system = score_model(evalset, Flaky(stub_for(evalset).replay), "stub-v1")
+    with pytest.raises(ValueError, match="without a system prompt"):
+        retry_errors(evalset, llm, no_system, system="FACTS")
+
+
+def test_runs_from_before_the_fingerprint_are_not_blocked(evalset):
+    class Flaky(StubLLM):
+        down = True
+
+        def generate(self, model, prompt, system=None):
+            if self.down and "refund" in prompt.lower():
+                raise LLMError("could not reach the Claude API")
+            return super().generate(model, prompt, system)
+
+    llm = Flaky(replay=stub_for(evalset).replay)
+    run = score_model(evalset, llm, "stub-v1", system="FACTS")
+    with connect(evalset) as con:  # what a run scored before this column existed looks like
+        con.execute(
+            "UPDATE runs SET system_sha256 = NULL, input_tokens = NULL, output_tokens = NULL "
+            "WHERE run_id = ?", [run],
+        )
+    llm.down = False
+    assert retry_errors(evalset, llm, run, system="ANY")[1] == 0
+    assert _run_meta(evalset, run) == (None, None, None)  # no partial token total
+
+
+def test_init_db_upgrades_an_old_runs_table(tmp_path):
+    import duckdb
+
+    from evalgen.db import init_db
+
+    path = tmp_path / "old.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute(
+        "CREATE TABLE runs (run_id VARCHAR PRIMARY KEY, model VARCHAR NOT NULL, "
+        "judge VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT now(), "
+        "n_cases INTEGER NOT NULL, n_errors INTEGER NOT NULL, mean_score DOUBLE, pass_rate DOUBLE)"
+    )
+    con.execute("INSERT INTO runs (run_id, model, judge, n_cases, n_errors) VALUES ('r', 'm', 'j', 1, 0)")
+    con.close()
+
+    init_db(path)
+    init_db(path)  # running it again is harmless
+    with connect(path) as con:
+        cols = {r[0] for r in con.execute("DESCRIBE runs").fetchall()}
+        row = con.execute("SELECT system_sha256, input_tokens, output_tokens FROM runs").fetchall()
+    assert {"system_sha256", "input_tokens", "output_tokens"} <= cols
+    assert row == [(None, None, None)]
+
+
 def test_cli_demo_flow(tmp_path, capsys):
     from evalgen.cli import main
 
