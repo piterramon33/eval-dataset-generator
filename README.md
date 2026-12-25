@@ -113,6 +113,8 @@ A run judged with the context is stored with the judge name `<model> + app conte
 - a cluster's mean score fell by `--cluster-drop` (default 0.5)
 - the overall pass rate fell by more than `--pass-rate-drop` (default 5 points)
 
+On a small set those rules are strict: with 18 cases, one case is 5.6 points of pass rate, so a single noisy verdict blocks a release. The report always counts the cases that flipped between pass and fail and gives a one-sided exact McNemar p-value for them; under 50 cases it also says how much one case moves the pass rate. To gate on that instead, pass `--min-significance 0.05`: the gate then fails only when the pass-rate drop is beyond `--pass-rate-drop` and significant at that level. Regressed cases and clusters are still listed for a person to read, but no longer fail the gate on their own. On 18 cases, at 0.05 it takes at least 5 flips from pass to fail, with none the other way, to fail.
+
 A case whose model or judge call errored is counted as failed, so an API outage cannot pass the gate.
 
 The Claude client retries dropped connections, rate limits and server errors up to 5 times with backoff. If cases still fail, score only those again instead of paying for the whole run:
@@ -147,9 +149,9 @@ Watch false passes most: those are outputs the judge would let ship that you wou
 - TF-IDF clustering groups prompts by vocabulary, so it separates topics well and paraphrases poorly. Swap in embeddings in `cluster.py` if your traffic needs it.
 - The sample logs are synthetic (a fictional note-taking product).
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
-- On a small set, one case moves the pass rate by more than the default 5-point threshold, so a single noisy case can block a release.
+- On a small set, one case moves the pass rate by more than the default 5-point threshold, so a single noisy case can block a release unless you pass `--min-significance`. The other side of that: a significance gate on a small set only catches large regressions.
 
-[ROADMAP.md](ROADMAP.md) lists the planned fixes for these, with what to change and how to know each is done: a regression gate that accounts for the size of the set, and scoring through the Message Batches API.
+[ROADMAP.md](ROADMAP.md) lists the planned work, with what to change and how to know it is done: scoring through the Message Batches API.
 
 ## Development
 

@@ -231,6 +231,71 @@ def test_thresholds_can_tolerate_some_regressed_cases(evalset):
     assert not compare_runs(evalset, base, cand, lenient).has_regression
 
 
+def test_mcnemar_p_matches_the_exact_binomial_tail():
+    from evalgen.regress import mcnemar_p
+
+    assert mcnemar_p(0, 0) == 1.0
+    assert mcnemar_p(1, 0) == 0.5
+    assert mcnemar_p(5, 0) == 1 / 32
+    assert mcnemar_p(3, 3) == 42 / 64  # P(X >= 3), X ~ Binomial(6, 1/2)
+    assert mcnemar_p(0, 4) == 1.0
+
+
+def _flip_one_case(db, run_id):
+    """Make one passing case of a run fail, as a single noisy judge verdict would."""
+    with connect(db) as con:
+        case = con.execute(
+            "SELECT case_id FROM results WHERE run_id = ? AND passed ORDER BY case_id LIMIT 1",
+            [run_id],
+        ).fetchall()[0][0]
+        con.execute(
+            "UPDATE results SET passed = FALSE, score = 1 WHERE run_id = ? AND case_id = ?",
+            [run_id, case],
+        )
+    return case
+
+
+def test_min_significance_tolerates_a_single_flipped_case(evalset):
+    llm = stub_for(evalset)
+    base = score_model(evalset, llm, "stub-v1")
+    cand = score_model(evalset, llm, "stub-v1")
+    case = _flip_one_case(evalset, cand)
+
+    default = compare_runs(evalset, base, cand)
+    assert default.has_regression  # unchanged behavior without the option
+    assert default.flips == (1, 0) and default.p_value == 0.5
+
+    lenient = compare_runs(evalset, base, cand, Thresholds(min_significance=0.05))
+    assert not lenient.has_regression
+    assert list(lenient.regressed_cases["case_id"]) == [case]  # still listed for a person
+    text = lenient.to_markdown()
+    assert "no significant regression" in text and case in text and "McNemar p = 0.500" in text
+
+
+def test_min_significance_still_fails_a_broad_regression(evalset):
+    class Flaky(StubLLM):
+        def generate(self, model, prompt, system=None):
+            if model == "broken":
+                raise LLMError("API down")
+            return super().generate(model, prompt, system)
+
+    llm = Flaky(replay=stub_for(evalset).replay)
+    base = score_model(evalset, llm, "stub-v1")
+    cand = score_model(evalset, llm, "broken")
+    report = compare_runs(evalset, base, cand, Thresholds(min_significance=0.05))
+    assert report.significant and report.has_regression
+    assert "REGRESSION" in report.to_markdown()
+
+
+def test_small_sets_say_how_much_one_case_moves_the_pass_rate(evalset):
+    llm = stub_for(evalset)
+    report = compare_runs(evalset, score_model(evalset, llm, "stub-v1"),
+                          score_model(evalset, llm, "stub-v1"))
+    n = len(report.cases)
+    assert n < 50
+    assert f"one case is {1 / n:.1%} of pass rate" in report.to_markdown()
+
+
 def _run_row(db, run_id):
     with connect(db) as con:
         return con.execute(

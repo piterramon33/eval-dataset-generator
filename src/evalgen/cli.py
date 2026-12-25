@@ -131,6 +131,13 @@ def cmd_runs(args) -> int:
     return 0
 
 
+def _probability(text: str) -> float:
+    value = float(text)
+    if not 0 < value < 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1, e.g. 0.05")
+    return value
+
+
 def cmd_compare(args) -> int:
     from .regress import Thresholds, compare_runs
     from .score import list_runs
@@ -152,6 +159,7 @@ def cmd_compare(args) -> int:
             cluster_drop=args.cluster_drop,
             pass_rate_drop=args.pass_rate_drop,
             max_regressed_cases=args.max_regressed_cases,
+            min_significance=args.min_significance,
         ),
     )
     text = report.to_markdown()
@@ -258,6 +266,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cluster-drop", type=float, default=0.5)
     p.add_argument("--pass-rate-drop", type=float, default=0.05)
     p.add_argument("--max-regressed-cases", type=int, default=0)
+    p.add_argument(
+        "--min-significance", type=_probability, default=None, metavar="ALPHA",
+        help="fail only on a pass-rate drop that is also significant at this level "
+             "(paired exact McNemar test), e.g. 0.05; regressed cases are still listed",
+    )
     p.add_argument("--report", help="also write the report to this markdown file")
     p.set_defaults(func=cmd_compare)
 

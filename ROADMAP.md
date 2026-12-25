@@ -12,30 +12,11 @@ Done so far:
   different system prompt, and adds its own tokens to the run's totals. Tokens are model and
   judge together; splitting them by role, or showing dollars from a price list kept current,
   are possible follow-ups if a cost per role turns out to matter.
+- `evalgen compare --min-significance 0.05` gates on a paired exact McNemar test, so a
+  single noisy case on a small set no longer blocks a release; the report always shows the
+  flips and the p-value, and on small sets how much one case moves the pass rate.
 
-## 1. A regression gate that accounts for the size of the set
-
-**Why.** With 18 cases, one case is 5.6 points of pass rate, more than the default
-`--pass-rate-drop` of 5 points, so a single noisy case blocks a release. The case-level rule
-(`--max-regressed-cases 0`) already does the same.
-
-**What to change.**
-
-- `regress.py`: alongside the current thresholds, compute whether the drop is larger than noise.
-  The two runs score the same cases, so the comparison is paired: an exact McNemar test on the
-  cases that flipped (passed in one run, failed in the other) fits, and needs no new dependency
-  (it is a binomial test on the flipped counts). Report the p-value and the number of flips.
-- Keep the existing thresholds as the default gate, so nothing changes for current users, and add
-  `--min-significance` (for example 0.05) that, when set, only flags an overall regression that
-  is also significant. Case-level regressions stay listed either way, because a person should
-  read them.
-- `to_markdown`: when the set is small (say under 50 cases), say how many cases one point of pass
-  rate is, so the reader can judge the numbers.
-
-**Done when.** On the stub data, a single flipped case is reported but does not fail the gate
-with `--min-significance`, a broad regression still does, and the default behavior is unchanged.
-
-## 2. Score runs with the Message Batches API
+## 1. Score runs with the Message Batches API
 
 **Why.** Two of the scoring runs lost a third to a half of their cases to dropped connections.
 The Message Batches API is processed server side and polled for results, so a dropped

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import comb
 from pathlib import Path
 
 import pandas as pd
@@ -16,6 +17,23 @@ class Thresholds:
     cluster_drop: float = 0.5     # a cluster regresses if its mean score falls by this much
     pass_rate_drop: float = 0.05  # the run regresses if its pass rate falls by more than this
     max_regressed_cases: int = 0  # how many regressed cases the gate tolerates
+    # When set (for example 0.05), the gate fails only on a pass-rate drop that is beyond
+    # pass_rate_drop AND significant at this level; regressed cases and clusters are still
+    # listed for a person to read, but do not fail the gate on their own. None: the rules above.
+    min_significance: float | None = None
+
+
+SMALL_SET = 50  # below this many cases, the report says how much one case moves the pass rate
+
+
+def mcnemar_p(worse: int, better: int) -> float:
+    """One-sided exact McNemar test: the chance of at least `worse` pass->fail flips out of
+    all flips if neither run were better, i.e. P(X >= worse) for X ~ Binomial(flips, 1/2).
+    Only cases that flipped carry information, since both runs score the same cases."""
+    n = worse + better
+    if n == 0:
+        return 1.0
+    return sum(comb(n, k) for k in range(worse, n + 1)) / 2**n
 
 
 @dataclass
@@ -47,11 +65,28 @@ class RegressionReport:
         return self.clusters[self.clusters["regressed"]]
 
     @property
+    def flips(self) -> tuple[int, int]:
+        """(pass->fail, fail->pass) counts over the shared cases."""
+        base, cand = self.cases["base_passed"], self.cases["cand_passed"]
+        return int((base & ~cand).sum()), int((~base & cand).sum())
+
+    @property
+    def p_value(self) -> float:
+        return mcnemar_p(*self.flips)
+
+    @property
     def overall_regressed(self) -> bool:
         return self.base_pass_rate - self.cand_pass_rate > self.thresholds.pass_rate_drop
 
     @property
+    def significant(self) -> bool:
+        alpha = self.thresholds.min_significance
+        return alpha is not None and self.p_value <= alpha
+
+    @property
     def has_regression(self) -> bool:
+        if self.thresholds.min_significance is not None:
+            return self.overall_regressed and self.significant
         return (
             len(self.regressed_cases) > self.thresholds.max_regressed_cases
             or len(self.regressed_clusters) > 0
@@ -59,7 +94,12 @@ class RegressionReport:
         )
 
     def to_markdown(self) -> str:
-        verdict = "REGRESSION - do not ship" if self.has_regression else "OK - no regression"
+        if self.has_regression:
+            verdict = "REGRESSION - do not ship"
+        elif self.thresholds.min_significance is not None and len(self.regressed_cases):
+            verdict = "OK - no significant regression (read the regressed cases)"
+        else:
+            verdict = "OK - no regression"
         lines = [
             f"# Regression report: {verdict}",
             "",
@@ -81,6 +121,21 @@ class RegressionReport:
             f"| mean score (1-5) | {self.base_mean:.2f} | {self.cand_mean:.2f} |",
             "",
         ]
+        worse, better = self.flips
+        alpha = self.thresholds.min_significance
+        lines += [
+            f"Pass/fail flips: {worse} case(s) went from pass to fail, {better} from fail to pass. "
+            f"One-sided exact McNemar p = {self.p_value:.3f}"
+            + (f" (gate level {alpha:g})." if alpha is not None else "."),
+            "",
+        ]
+        if len(self.cases) < SMALL_SET:
+            lines += [
+                f"Small set: one case is {1 / len(self.cases):.1%} of pass rate, so a few noisy "
+                "cases can look like a regression."
+                + (" Consider `--min-significance 0.05`." if alpha is None else ""),
+                "",
+            ]
         if self.only_in_baseline or self.only_in_candidate:
             lines += [
                 f"Not compared: {self.only_in_baseline} case(s) only in the baseline run, "
