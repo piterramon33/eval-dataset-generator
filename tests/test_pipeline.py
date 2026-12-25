@@ -231,6 +231,153 @@ def test_thresholds_can_tolerate_some_regressed_cases(evalset):
     assert not compare_runs(evalset, base, cand, lenient).has_regression
 
 
+# --- 04 scoring through batches ------------------------------------------------
+
+
+class BatchStub(StubLLM):
+    """The stub with in-memory batches that counts how many it was asked to create."""
+
+    def __init__(self, replay, hold=frozenset(), fail=frozenset()):
+        super().__init__(replay=replay)
+        self.hold, self.fail, self.created = frozenset(hold), set(fail), 0
+
+    def submit_batch(self, requests):
+        self.created += 1
+        return super().submit_batch(requests)
+
+    def batch_results(self, batch_id):
+        out = super().batch_results(batch_id)
+        kind = self.batches[batch_id][0][1]["kind"]
+        for case_id in self.fail:  # a request the batch could not run
+            if case_id in out and kind == "generate":
+                out[case_id] = LLMError("batch request failed, api_error: Internal server error")
+        return out
+
+
+def _table(db, run_id):
+    df = _results(db, run_id)
+    return df.astype(object).where(df.notna(), None).to_dict("records")
+
+
+def _pending(db):
+    with connect(db) as con:
+        return con.execute("SELECT count(*) FROM batch_jobs").fetchall()[0][0], con.execute(
+            "SELECT count(*) FROM batch_outputs").fetchall()[0][0]
+
+
+def test_batch_run_stores_the_same_results_as_a_direct_run(evalset):
+    from evalgen.score import score_model_batch
+
+    llm = BatchStub(stub_for(evalset).replay)
+    direct = score_model(evalset, llm, "stub-v2", system="FACTS")
+    batch, finished = score_model_batch(evalset, llm, "stub-v2", system="FACTS", sleep=None)
+
+    assert finished and llm.created == 2
+    assert _table(evalset, batch) == _table(evalset, direct)
+    assert _run_row(evalset, batch) == _run_row(evalset, direct)
+    with connect(evalset) as con:
+        judge, sha, ids = con.execute(
+            "SELECT judge, system_sha256, batch_ids FROM runs WHERE run_id = ?", [batch]
+        ).fetchall()[0]
+    assert judge == "stub-judge" and len(sha) == 64 and ids == "stubbatch_1,stubbatch_2"
+    assert _pending(evalset) == (0, 0)
+    assert compare_runs(evalset, direct, batch).regressed_cases.empty
+
+
+@pytest.mark.parametrize("held", ["generate", "judge"])
+def test_a_stopped_batch_run_resumes_without_paying_twice(evalset, held):
+    from evalgen.score import list_runs, resume_batch, score_model_batch
+
+    llm = BatchStub(stub_for(evalset).replay, hold={held})
+    run, finished = score_model_batch(evalset, llm, "stub-v1", wait=False)
+    assert not finished
+    assert run not in set(list_runs(evalset)["run_id"])  # compare and the app never see it
+    assert llm.created == (1 if held == "generate" else 2)
+
+    assert not resume_batch(evalset, llm, run, wait=False)  # still processing: no new batch
+    llm.hold = frozenset()
+    assert resume_batch(evalset, llm, run, wait=False)
+    assert llm.created == 2 and _pending(evalset) == (0, 0)
+    assert run in set(list_runs(evalset)["run_id"])
+    with pytest.raises(ValueError, match="already stored"):
+        resume_batch(evalset, llm, run)
+
+
+def test_a_crash_while_storing_the_run_is_resumed_from_the_ended_batch(evalset, monkeypatch):
+    import evalgen.score as score
+
+    llm = BatchStub(stub_for(evalset).replay)
+    real = score.insert_df
+    calls = {"n": 0}
+
+    def crash_once(con, table, df, select="*"):
+        if table == "results" and not calls["n"]:
+            calls["n"] += 1
+            raise OSError("disk full")
+        return real(con, table, df, select)
+
+    monkeypatch.setattr(score, "insert_df", crash_once)
+    with pytest.raises(OSError):
+        score.score_model_batch(evalset, llm, "stub-v1", sleep=None)
+    [run] = score.list_batch_jobs(evalset)["run_id"]
+    assert run not in set(score.list_runs(evalset)["run_id"])  # the transaction rolled back
+
+    assert score.resume_batch(evalset, llm, run)
+    assert llm.created == 2 and _run_row(evalset, run)[0] == len(load_cases(evalset, "approved"))
+
+
+def test_batch_failures_are_stored_as_errors_and_retry_finishes_them(evalset):
+    from evalgen.score import score_model_batch
+
+    cases = list(load_cases(evalset, "approved")["case_id"])
+    llm = BatchStub(stub_for(evalset).replay, fail=set(cases[:2]))
+    run, _ = score_model_batch(evalset, llm, "stub-v1", sleep=None)
+    errors = {r.case_id: r.error for r in _results(evalset, run).itertuples()
+              if isinstance(r.error, str)}  # a missing error comes back as NaN, which is truthy
+    assert set(errors) == set(cases[:2]) and "Internal server error" in errors[cases[0]]
+
+    assert retry_errors(evalset, stub_for(evalset), run) == (2, 0)
+
+
+def test_no_judge_batch_when_every_generation_failed(evalset):
+    from evalgen.score import score_model_batch
+
+    cases = set(load_cases(evalset, "approved")["case_id"])
+    llm = BatchStub(stub_for(evalset).replay, fail=cases)
+    run, finished = score_model_batch(evalset, llm, "stub-v1", sleep=None)
+    assert finished and llm.created == 1  # an empty batch would be rejected
+    n_cases, n_errors, _, pass_rate = _run_row(evalset, run)
+    assert n_errors == n_cases == len(cases) and pass_rate == 0
+
+
+def test_resume_checks_the_system_prompt_and_the_run(evalset):
+    from evalgen.score import resume_batch, score_model_batch
+
+    llm = BatchStub(stub_for(evalset).replay, hold={"generate"})
+    run, _ = score_model_batch(evalset, llm, "stub-v1", system="FACTS", wait=False)
+    with pytest.raises(ValueError, match="different system prompt"):
+        resume_batch(evalset, llm, run, system="OTHER")
+    with pytest.raises(ValueError, match="no batch run in progress"):
+        resume_batch(evalset, llm, "no-such-run")
+
+
+def test_cli_batch_flow(tmp_path, capsys):
+    from evalgen.cli import main
+
+    db = str(tmp_path / "cli.duckdb")
+    logs = str(tmp_path / "logs.jsonl")
+    assert main(["demo-data", "--out", logs, "-n", "200"]) == 0
+    for argv in (["ingest", logs], ["cluster", "-k", "6"], ["draft", "--limit", "20"],
+                 ["approve", "--all"]):
+        assert main(["--db", db, *argv]) == 0
+    capsys.readouterr()
+    assert main(["--db", db, "score", "--model", "stub-v1", "--batch"]) == 0
+    out = capsys.readouterr().out
+    assert "submitted batch run" in out and "pass rate" in out
+    assert main(["--db", db, "resume-batch"]) == 0
+    assert "no batch runs in progress" in capsys.readouterr().out
+
+
 def test_mcnemar_p_matches_the_exact_binomial_tail():
     from evalgen.regress import mcnemar_p
 

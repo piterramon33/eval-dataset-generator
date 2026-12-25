@@ -74,6 +74,22 @@ evalgen compare --report regression_report.md
 - Drafts and verdicts come back as Pydantic models through structured outputs, so nothing is parsed out of free text.
 - Each run records the tokens it was billed, model and judge together, and `score`, `retry` and `evalgen runs` show them. Input counts prompt-cache reads and writes too. Prices change, so the tool reports tokens rather than dollars: multiply by the current prices for the two models. Runs scored before this was added show no tokens.
 
+### Scoring through the Message Batches API
+
+Add `--batch` to `score` to send the run as two [message batches](https://platform.claude.com/docs/en/build-with-claude/batch-processing): all the generations first, then all the judge calls on the outputs that came back. Batches are billed at half the list price and processed on Anthropic's side, so a dropped connection does not lose work. Most batches end within an hour; a batch that has not ended after 24 hours expires.
+
+```bash
+evalgen score --llm claude --model claude-haiku-5-5 --system-file prompt.txt --batch
+evalgen resume-batch                                       # list batch runs in progress
+evalgen resume-batch --run <run-id> --llm claude --system-file prompt.txt
+```
+
+- The batch ids are stored as soon as each batch is created. If the command stops, or you pass `--no-wait`, `resume-batch` picks the batches up again instead of paying for them twice. It exits 3 while a batch is still processing.
+- A run in progress is kept apart, so `compare`, `runs` and the app only see it once both batches are read. It is then stored like any other run, with the same judge name, and its tokens are billed at the batch price.
+- Requests a batch could not run (an error, expiry or cancellation) are stored as errors, so `evalgen retry` finishes them, at the normal price.
+- The batch is created once, with no automatic retry, because the API takes no idempotency key and a retry after a dropped response could create a second batch. If the connection drops at that moment, check the Batches page in the Claude Console before scoring again.
+- Batch results are kept for 29 days, so resume a run within that time.
+
 ## Log format
 
 JSONL or CSV, one prompt/response pair per row. Only `prompt` and `response` are required.
@@ -151,7 +167,7 @@ Watch false passes most: those are outputs the judge would let ship that you wou
 - DuckDB allows one writing process per file. The CLI and the app open short-lived connections, but a long scoring run and a review click can still collide; retry if you see a lock error.
 - On a small set, one case moves the pass rate by more than the default 5-point threshold, so a single noisy case can block a release unless you pass `--min-significance`. The other side of that: a significance gate on a small set only catches large regressions.
 
-[ROADMAP.md](ROADMAP.md) lists the planned work, with what to change and how to know it is done: scoring through the Message Batches API.
+[ROADMAP.md](ROADMAP.md) lists what has been built from these and the smaller ideas still open.
 
 ## Development
 

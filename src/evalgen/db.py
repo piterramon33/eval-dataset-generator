@@ -83,6 +83,30 @@ CREATE TABLE IF NOT EXISTS judge_labels (
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS system_sha256 VARCHAR;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS input_tokens BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS output_tokens BIGINT;
+-- Batch runs: the generation and judge batch ids, NULL for a run scored call by call.
+-- Batch tokens are billed at half the list price.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS batch_ids VARCHAR;
+-- A batch run still in flight. It moves to runs and results only once both batches are
+-- read, so compare, the app and `evalgen runs` never see a half-scored run.
+CREATE TABLE IF NOT EXISTS batch_jobs (
+    run_id            VARCHAR PRIMARY KEY,
+    model             VARCHAR NOT NULL,
+    judge             VARCHAR NOT NULL,
+    system_sha256     VARCHAR NOT NULL,
+    generate_batch_id VARCHAR,
+    judge_batch_id    VARCHAR,
+    gen_input_tokens  BIGINT,
+    gen_output_tokens BIGINT,
+    created_at        TIMESTAMP NOT NULL DEFAULT now()
+);
+-- The generation results of a batch run, kept while its judge batch runs.
+CREATE TABLE IF NOT EXISTS batch_outputs (
+    run_id  VARCHAR NOT NULL,
+    case_id VARCHAR NOT NULL,
+    output  VARCHAR,
+    error   VARCHAR,
+    PRIMARY KEY (run_id, case_id)
+);
 """
 
 

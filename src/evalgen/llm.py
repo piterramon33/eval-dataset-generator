@@ -89,6 +89,18 @@ def _tag(name: str, text: str) -> str:
     return f"<{name}>\n{text}\n</{name}>"
 
 
+def _json_format(schema: type[BaseModel]) -> dict:
+    """The `output_config.format` that messages.parse sends for `schema`.
+
+    Built with the SDK's own transform, which drops JSON Schema keywords the API does not
+    accept, so a batch request matches a direct call byte for byte. The transform is not a
+    public SDK function; a test checks the two requests stay identical."""
+    from anthropic._models import TypeAdapter
+    from anthropic.lib._parse._transform import transformed_json_schema
+
+    return {"type": "json_schema", "schema": transformed_json_schema(TypeAdapter(schema))}
+
+
 class ClaudeLLM:
     """Claude API implementation. Credentials come from the environment (`ant auth login`
     profile or ANTHROPIC_API_KEY)."""
@@ -162,15 +174,19 @@ class ClaudeLLM:
             raise LLMError("response was cut off at max_tokens")
         return response
 
-    def _parse(self, model: str, system: str, user: str, schema: type[T]) -> T:
-        response = self._call(
-            self.client.messages.parse,
+    def _parse_kwargs(self, model: str, system: str, user: str, schema: type[T]) -> dict:
+        return dict(
             model=model,
             max_tokens=16000,
             system=system,
             messages=[{"role": "user", "content": user}],
             output_config={"effort": self.effort},
             output_format=schema,
+        )
+
+    def _parse(self, model: str, system: str, user: str, schema: type[T]) -> T:
+        response = self._call(
+            self.client.messages.parse, **self._parse_kwargs(model, system, user, schema)
         )
         if response.stop_reason == "refusal":
             raise LLMError(f"{model} declined the request")
@@ -182,17 +198,35 @@ class ClaudeLLM:
         user = _tag("user_prompt", prompt) + "\n\n" + _tag("logged_response", observed_response)
         return self._parse(self.draft_model, DRAFT_SYSTEM, user, DraftedExpectation)
 
-    def generate(self, model: str, prompt: str, system: str | None = None) -> str:
+    def _generate_kwargs(self, model: str, prompt: str, system: str | None) -> dict:
         kwargs = dict(
             model=model, max_tokens=16000, messages=[{"role": "user", "content": prompt}]
         )
         if system:
             kwargs["system"] = system
-        response = self._call(self.client.messages.create, **kwargs)
+        return kwargs
+
+    def generate(self, model: str, prompt: str, system: str | None = None) -> str:
+        response = self._call(self.client.messages.create, **self._generate_kwargs(model, prompt, system))
+        return self._output_text(response)
+
+    @staticmethod
+    def _output_text(response) -> str:
         if response.stop_reason == "refusal":
             # A refusal is a real behaviour of the model under test: grade it, don't hide it.
             return "[The model declined to answer this request.]"
         return "".join(b.text for b in response.content if b.type == "text")
+
+    def _judge_kwargs(self, prompt, expected_output, criteria, output, context) -> dict:
+        parts = [_tag("application_context", context)] if context else []
+        parts += [
+            _tag("user_prompt", prompt),
+            _tag("reference_answer", expected_output),
+            _tag("grading_criteria", "\n".join(f"- {c}" for c in criteria)),
+            _tag("candidate_output", output),
+        ]
+        system = JUDGE_SYSTEM + JUDGE_CONTEXT_RULE if context else JUDGE_SYSTEM
+        return self._parse_kwargs(self.judge_model, system, "\n\n".join(parts), JudgeVerdict)
 
     def judge(
         self,
@@ -202,15 +236,110 @@ class ClaudeLLM:
         output: str,
         context: str | None = None,
     ) -> JudgeVerdict:
-        parts = [_tag("application_context", context)] if context else []
-        parts += [
-            _tag("user_prompt", prompt),
-            _tag("reference_answer", expected_output),
-            _tag("grading_criteria", "\n".join(f"- {c}" for c in criteria)),
-            _tag("candidate_output", output),
-        ]
-        system = JUDGE_SYSTEM + JUDGE_CONTEXT_RULE if context else JUDGE_SYSTEM
-        return self._parse(self.judge_model, system, "\n\n".join(parts), JudgeVerdict)
+        kwargs = self._judge_kwargs(prompt, expected_output, criteria, output, context)
+        response = self._call(self.client.messages.parse, **kwargs)
+        if response.stop_reason == "refusal":
+            raise LLMError(f"{self.judge_model} declined the request")
+        if response.parsed_output is None:
+            raise LLMError(f"no structured output (stop_reason={response.stop_reason})")
+        return response.parsed_output
+
+    # --- Message Batches -------------------------------------------------------
+    # Same requests as generate() and judge(), sent as one batch at half the price and
+    # read back later. A batch request carries only plain params, so the Pydantic output
+    # format that messages.parse converts on the fly is converted here the same way.
+
+    def generate_request(self, model: str, prompt: str, system: str | None = None) -> dict:
+        return self._generate_kwargs(model, prompt, system)
+
+    def judge_request(
+        self, prompt: str, expected_output: str, criteria: list[str], output: str,
+        context: str | None = None,
+    ) -> dict:
+        kwargs = self._judge_kwargs(prompt, expected_output, criteria, output, context)
+        schema = kwargs.pop("output_format")
+        kwargs["output_config"] = {**kwargs["output_config"], "format": _json_format(schema)}
+        return kwargs
+
+    def submit_batch(self, requests: list[tuple[str, dict]]) -> str:
+        """Create a batch of (custom_id, params) requests and return its id.
+
+        Sent once, with no automatic retry: the API takes no idempotency key, so a retry
+        after a dropped response could create and bill a second batch."""
+        a = self._anthropic
+        try:
+            batch = self.client.with_options(max_retries=0).messages.batches.create(
+                requests=[{"custom_id": cid, "params": params} for cid, params in requests]
+            )
+        except a.APIConnectionError as exc:
+            raise LLMError(
+                "the connection dropped while creating the batch, so it may have been created "
+                "anyway: check the Batches page in the Claude Console before scoring again, "
+                "or a second batch will be billed"
+            ) from exc
+        except a.APIStatusError as exc:
+            raise LLMError(f"batch rejected, API error {exc.status_code}: {exc.message}") from exc
+        return batch.id
+
+    def batch_ended(self, batch_id: str) -> bool:
+        try:
+            batch = self.client.messages.batches.retrieve(batch_id)
+        except self._anthropic.AnthropicError as exc:
+            raise LLMError(f"could not read batch {batch_id}: {exc}") from exc
+        return batch.processing_status == "ended"
+
+    def batch_results(self, batch_id: str) -> dict[str, object]:
+        """custom_id -> the Message of a succeeded request, or an LLMError for the others."""
+        a = self._anthropic
+        try:
+            items = list(self.client.messages.batches.results(batch_id))
+        except a.NotFoundError as exc:
+            raise LLMError(
+                f"no results for batch {batch_id}: results are kept 29 days after a batch is created"
+            ) from exc
+        except a.AnthropicError as exc:  # also raised when an ended batch has no results_url
+            raise LLMError(f"could not read the results of batch {batch_id}: {exc}") from exc
+        out: dict[str, object] = {}
+        for item in items:
+            r = item.result
+            if r.type == "succeeded":
+                out[item.custom_id] = r.message
+            elif r.type == "errored":
+                err = getattr(getattr(r, "error", None), "error", None)
+                detail = f"{err.type}: {err.message}" if err else "unknown error"
+                out[item.custom_id] = LLMError(f"batch request failed, {detail}")
+            elif r.type == "expired":
+                out[item.custom_id] = LLMError("batch expired after 24 hours before this request ran")
+            else:
+                out[item.custom_id] = LLMError("batch was canceled before this request ran")
+        return out
+
+    @staticmethod
+    def message_tokens(message) -> tuple[int, int]:
+        u = getattr(message, "usage", None)
+        if u is None:
+            return 0, 0
+        tokens_in = sum(
+            getattr(u, f, None) or 0
+            for f in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        return tokens_in, getattr(u, "output_tokens", None) or 0
+
+    def output_from(self, message) -> str:
+        if message.stop_reason == "max_tokens":
+            raise LLMError("response was cut off at max_tokens")
+        return self._output_text(message)
+
+    def verdict_from(self, message) -> JudgeVerdict:
+        if message.stop_reason == "max_tokens":
+            raise LLMError("response was cut off at max_tokens")
+        if message.stop_reason == "refusal":
+            raise LLMError(f"{self.judge_model} declined the request")
+        text = "".join(b.text for b in message.content if b.type == "text")
+        try:
+            return JudgeVerdict.model_validate_json(text)
+        except ValidationError as exc:
+            raise LLMError("response was not valid structured output (possibly cut off)") from exc
 
 
 def _tokens(text: str) -> set[str]:
@@ -256,6 +385,51 @@ class StubLLM:
 
     def usage(self) -> tuple[int, int]:
         return 0, 0  # no API calls
+
+    # In-memory batches, so the batch path of step 04 runs offline. A batch "ends" as soon
+    # as it is checked unless its kind is in `hold`, which lets tests stop a run midway.
+
+    def generate_request(self, model: str, prompt: str, system: str | None = None) -> dict:
+        return {"kind": "generate", "model": model, "prompt": prompt, "system": system}
+
+    def judge_request(self, prompt, expected_output, criteria, output, context=None) -> dict:
+        return {"kind": "judge", "args": (prompt, expected_output, list(criteria), output)}
+
+    def submit_batch(self, requests: list[tuple[str, dict]]) -> str:
+        if not hasattr(self, "batches"):
+            self.batches: dict[str, list[tuple[str, dict]]] = {}
+        batch_id = f"stubbatch_{len(self.batches) + 1}"
+        self.batches[batch_id] = list(requests)
+        return batch_id
+
+    hold: frozenset = frozenset()
+
+    def batch_ended(self, batch_id: str) -> bool:
+        return self.batches[batch_id][0][1]["kind"] not in self.hold
+
+    def batch_results(self, batch_id: str) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for custom_id, req in self.batches[batch_id]:
+            try:
+                if req["kind"] == "generate":
+                    out[custom_id] = self.generate(req["model"], req["prompt"], req["system"])
+                else:
+                    out[custom_id] = self.judge(*req["args"])
+            except LLMError as exc:
+                out[custom_id] = exc
+        return out
+
+    @staticmethod
+    def message_tokens(message) -> tuple[int, int]:
+        return 0, 0
+
+    @staticmethod
+    def output_from(message) -> str:
+        return message
+
+    @staticmethod
+    def verdict_from(message) -> JudgeVerdict:
+        return message
 
     def judge(
         self,

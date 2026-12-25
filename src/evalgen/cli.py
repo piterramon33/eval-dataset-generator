@@ -9,7 +9,7 @@ from pathlib import Path
 import duckdb
 
 from .db import connect, default_db_path, init_db
-from .llm import DEFAULT_MODEL, LLM, ClaudeLLM, StubLLM
+from .llm import DEFAULT_MODEL, LLM, ClaudeLLM, LLMError, StubLLM
 
 
 def _make_llm(args) -> LLM:
@@ -79,14 +79,58 @@ def cmd_export(args) -> int:
 
 
 def cmd_score(args) -> int:
-    from .score import list_runs, score_model
+    from .score import resume_batch, score_model, start_batch
 
     system = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else None
-    run_id = score_model(
-        args.db, _make_llm(args), args.model, system=system, workers=args.workers,
-        judge_context=not args.no_judge_context,
+    if not args.batch:
+        run_id = score_model(
+            args.db, _make_llm(args), args.model, system=system, workers=args.workers,
+            judge_context=not args.no_judge_context,
+        )
+        return _print_run(args.db, run_id)
+
+    llm = _make_llm(args)
+    run_id = start_batch(args.db, llm, args.model, system=system,
+                         judge_context=not args.no_judge_context)
+    print(f"submitted batch run {run_id}")
+    try:
+        finished = resume_batch(args.db, llm, run_id, system=system, wait=not args.no_wait)
+    except KeyboardInterrupt:
+        finished = False
+    return _batch_outcome(args, run_id, finished)
+
+
+def cmd_resume_batch(args) -> int:
+    from .score import list_batch_jobs, resume_batch
+
+    if not args.run:
+        jobs = list_batch_jobs(args.db)
+        print("no batch runs in progress" if jobs.empty else jobs.to_string(index=False))
+        return 0
+    system = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else None
+    try:
+        finished = resume_batch(args.db, _make_llm(args), args.run, system=system,
+                                wait=not args.no_wait)
+    except KeyboardInterrupt:
+        finished = False
+    return _batch_outcome(args, args.run, finished)
+
+
+def _batch_outcome(args, run_id, finished) -> int:
+    if finished:
+        return _print_run(args.db, run_id)
+    system = f" --system-file {args.system_file}" if args.system_file else ""
+    print(
+        f"batch run {run_id} is still processing (most batches end within an hour, at most 24).\n"
+        f"Continue it later with: evalgen resume-batch --run {run_id} --llm {args.llm}{system}"
     )
-    run = list_runs(args.db).set_index("run_id").loc[run_id]
+    return 3
+
+
+def _print_run(db, run_id) -> int:
+    from .score import list_runs
+
+    run = list_runs(db).set_index("run_id").loc[run_id]
     mean = "n/a" if run.mean_score != run.mean_score else f"{run.mean_score:.2f}"
     print(
         f"run {run_id}: {run.n_cases} cases, pass rate {run.pass_rate:.1%}, "
@@ -247,8 +291,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--system-file", help="file with the system prompt the model runs with")
     p.add_argument("--no-judge-context", action="store_true",
                    help="do not show the system prompt to the judge (it does by default)")
+    p.add_argument("--batch", action="store_true",
+                   help="score through the Message Batches API: half the price, results "
+                        "usually within an hour; the run can be resumed if this stops")
+    p.add_argument("--no-wait", action="store_true",
+                   help="with --batch, submit and return; finish later with resume-batch")
     llm_options(p)
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("resume-batch", help="continue a batch run, or list the ones in progress")
+    p.add_argument("--run", help="run id (omit to list batch runs in progress)")
+    p.add_argument("--system-file", help="the same system prompt file the run was started with")
+    p.add_argument("--no-wait", action="store_true", help="check once and return")
+    llm_options(p)
+    p.set_defaults(func=cmd_resume_batch)
 
     p = sub.add_parser("retry", help="score again the cases of a run that failed with an error")
     p.add_argument("--run", required=True, help="run id")
@@ -302,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         init_db(args.db)
         return args.func(args)
-    except (ValueError, OSError, duckdb.Error) as exc:
+    except (ValueError, OSError, duckdb.Error, LLMError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
