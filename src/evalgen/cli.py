@@ -97,6 +97,8 @@ def cmd_score(args) -> int:
         finished = resume_batch(args.db, llm, run_id, system=system, wait=not args.no_wait)
     except KeyboardInterrupt:
         finished = False
+    except LLMError as exc:  # e.g. the network dropped while checking on the batch
+        return _batch_outcome(args, run_id, False, error=exc)
     return _batch_outcome(args, run_id, finished)
 
 
@@ -113,16 +115,26 @@ def cmd_resume_batch(args) -> int:
                                 wait=not args.no_wait)
     except KeyboardInterrupt:
         finished = False
+    except LLMError as exc:
+        return _batch_outcome(args, args.run, False, error=exc)
     return _batch_outcome(args, args.run, finished)
 
 
-def _batch_outcome(args, run_id, finished) -> int:
+def _batch_outcome(args, run_id, finished, error=None) -> int:
     if finished:
         return _print_run(args.db, run_id)
-    system = f" --system-file {args.system_file}" if args.system_file else ""
+    options = f" --llm {args.llm}"
+    if getattr(args, "judge_model", DEFAULT_MODEL) != DEFAULT_MODEL:
+        options += f" --judge-model {args.judge_model}"
+    if args.system_file:
+        options += f" --system-file {args.system_file}"
+    hint = f"Continue it later with: evalgen resume-batch --run {run_id}{options}"
+    if error is not None:
+        print(f"error: {error}\nbatch run {run_id} is kept. {hint}", file=sys.stderr)
+        return 2
     print(
         f"batch run {run_id} is still processing (most batches end within an hour, at most 24).\n"
-        f"Continue it later with: evalgen resume-batch --run {run_id} --llm {args.llm}{system}"
+        + hint
     )
     return 3
 

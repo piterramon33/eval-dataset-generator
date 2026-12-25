@@ -378,6 +378,28 @@ def test_cli_batch_flow(tmp_path, capsys):
     assert "no batch runs in progress" in capsys.readouterr().out
 
 
+def test_cli_keeps_a_batch_run_when_checking_on_it_fails(tmp_path, capsys, monkeypatch):
+    from evalgen.cli import main
+
+    db = str(tmp_path / "cli.duckdb")
+    logs = str(tmp_path / "logs.jsonl")
+    assert main(["demo-data", "--out", logs, "-n", "200"]) == 0
+    for argv in (["ingest", logs], ["cluster", "-k", "6"], ["draft", "--limit", "20"],
+                 ["approve", "--all"]):
+        assert main(["--db", db, *argv]) == 0
+    capsys.readouterr()
+
+    def offline(self, batch_id):
+        raise LLMError(f"could not read batch {batch_id}: connection reset")
+
+    monkeypatch.setattr(StubLLM, "batch_ended", offline)
+    assert main(["--db", db, "score", "--model", "stub-v1", "--batch"]) == 2
+    err = capsys.readouterr().err
+    assert "connection reset" in err and "evalgen resume-batch --run stub-v1-" in err
+    assert main(["--db", db, "resume-batch"]) == 0
+    assert "stubbatch_1" in capsys.readouterr().out  # the run is kept, ready to resume
+
+
 def test_mcnemar_p_matches_the_exact_binomial_tail():
     from evalgen.regress import mcnemar_p
 

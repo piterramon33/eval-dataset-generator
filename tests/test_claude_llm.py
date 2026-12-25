@@ -242,7 +242,7 @@ def test_batch_results_become_outputs_verdicts_and_errors():
 
 def test_a_batch_is_created_once_even_if_the_connection_drops():
     llm, seen = make_batch_llm([], create_error=httpx2.ConnectError("connection reset"))
-    with pytest.raises(LLMError, match="check the Batches page in the Claude Console"):
+    with pytest.raises(LLMError, match="Check the Batches page in the Claude Console"):
         llm.submit_batch([("case_1", llm.generate_request("claude-haiku-5-5", "q"))])
     posts = [s for s in seen if s[0] == "POST"]
     assert len(posts) == 1  # no automatic retry that could bill a second batch

@@ -264,7 +264,7 @@ class ClaudeLLM:
     def submit_batch(self, requests: list[tuple[str, dict]]) -> str:
         """Create a batch of (custom_id, params) requests and return its id.
 
-        Sent once, with no automatic retry: the API takes no idempotency key, so a retry
+        Sent once, with no automatic retry: the SDK sends no idempotency key, so a retry
         after a dropped response could create and bill a second batch."""
         a = self._anthropic
         try:
@@ -274,8 +274,9 @@ class ClaudeLLM:
         except a.APIConnectionError as exc:
             raise LLMError(
                 "the connection dropped while creating the batch, so it may have been created "
-                "anyway: check the Batches page in the Claude Console before scoring again, "
-                "or a second batch will be billed"
+                "anyway without being recorded here. Check the Batches page in the Claude Console "
+                "and cancel any batch created just now (canceled requests are not billed), then "
+                "run the same command again; otherwise both batches are billed"
             ) from exc
         except a.APIStatusError as exc:
             raise LLMError(f"batch rejected, API error {exc.status_code}: {exc.message}") from exc

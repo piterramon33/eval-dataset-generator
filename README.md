@@ -87,7 +87,9 @@ evalgen resume-batch --run <run-id> --llm claude --system-file prompt.txt
 - The batch ids are stored as soon as each batch is created. If the command stops, or you pass `--no-wait`, `resume-batch` picks the batches up again instead of paying for them twice. It exits 3 while a batch is still processing.
 - A run in progress is kept apart, so `compare`, `runs` and the app only see it once both batches are read. It is then stored like any other run, with the same judge name, and its tokens are billed at the batch price.
 - Requests a batch could not run (an error, expiry or cancellation) are stored as errors, so `evalgen retry` finishes them, at the normal price.
-- The batch is created once, with no automatic retry, because the API takes no idempotency key and a retry after a dropped response could create a second batch. If the connection drops at that moment, check the Batches page in the Claude Console before scoring again.
+- Each batch is created once, with no automatic retry, because the SDK sends no idempotency key and a retry after a dropped response could create a second batch. If the connection drops at that moment, the batch may exist without being recorded here: check the Batches page in the Claude Console, cancel any batch created just then (canceled requests are not billed), and run the same `score` or `resume-batch` command again.
+- If checking on a batch fails, for example because the network is down, the command says so and prints how to resume; nothing is lost.
+- Retrying failed cases of a batch run with `evalgen retry` is billed at the normal price, so the run's token total then mixes the two prices.
 - Batch results are kept for 29 days, so resume a run within that time.
 
 ## Log format
