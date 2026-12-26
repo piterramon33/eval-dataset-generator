@@ -17,7 +17,7 @@ Done so far:
   flips and the p-value, and on small sets how much one case moves the pass rate.
 - `evalgen score --batch` scores a run through two message batches at half the price;
   the batch ids are stored as they are created, so `evalgen resume-batch` picks up a
-  stopped run instead of paying twice. Verified against a mocked API only so far.
+  stopped run instead of paying twice. Verified with a real 18-case run on 2026-12-26: same pass rate and mean score as the direct baseline.
 
 ## Next: smaller ideas, not scheduled
 
