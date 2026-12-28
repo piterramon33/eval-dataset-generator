@@ -747,3 +747,75 @@ def test_cli_demo_flow(tmp_path, capsys):
         run = con.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()[0]
     assert main(["--db", db, "retry", "--run", run]) == 0
     assert "no failed cases" in capsys.readouterr().out
+
+
+# --- importing an exported eval set (the CI flow) -----------------------------
+
+
+def test_import_evalset_round_trips_an_export(evalset, tmp_path):
+    from evalgen.draft import import_evalset
+
+    out = tmp_path / "evalset.jsonl"
+    n = export_evalset(evalset, out)
+    fresh = tmp_path / "fresh.duckdb"
+    report = import_evalset(fresh, out)
+    assert (report.imported, report.skipped) == (n, 0)
+    cols = ["case_id", "cluster_label", "prompt", "expected_output", "grading_criteria"]
+    before = load_cases(evalset, "approved")[cols].reset_index(drop=True)
+    after = load_cases(fresh, "approved")[cols].reset_index(drop=True)
+    assert after.equals(before)
+    again = import_evalset(fresh, out)
+    assert (again.imported, again.skipped) == (0, n)
+
+
+def test_import_evalset_never_overwrites_a_review(evalset, tmp_path):
+    from evalgen.draft import import_evalset
+
+    out = tmp_path / "evalset.jsonl"
+    export_evalset(evalset, out)
+    case_id = json.loads(out.read_text(encoding="utf-8").splitlines()[0])["case_id"]
+    review_case(evalset, case_id, "rejected", reviewer_notes="bad reference")
+    report = import_evalset(evalset, out)
+    assert report.imported == 0
+    status = load_cases(evalset).set_index("case_id").loc[case_id, "status"]
+    assert status == "rejected"
+
+
+def test_import_evalset_rejects_a_bad_line_without_writing(tmp_path):
+    from evalgen.draft import import_evalset
+
+    good = {"case_id": "c1", "cluster_label": "t", "prompt": "p",
+            "expected_output": "e", "grading_criteria": ["ok"]}
+    bad = dict(good, case_id="c2", grading_criteria=[" "])
+    path = tmp_path / "set.jsonl"
+    path.write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n", encoding="utf-8")
+    fresh = tmp_path / "fresh.duckdb"
+    with pytest.raises(ValueError, match="line 2"):
+        import_evalset(fresh, path)
+    path.write_text(json.dumps(good) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="more than once"):
+        import_evalset(fresh, path)
+    assert not fresh.exists() or load_cases(fresh).empty
+
+
+def test_cli_ci_flow_scores_both_versions_in_a_fresh_db(evalset, tmp_path, capsys):
+    """The steps of examples/github-actions/regression-gate.yml, with the stub LLM."""
+    from evalgen.cli import main
+
+    out = str(tmp_path / "evalset.jsonl")
+    export_evalset(evalset, out)
+    base_prompt = tmp_path / "base.txt"
+    base_prompt.write_text("You are a support assistant.", encoding="utf-8")
+    for candidate, expected in (("stub-v1", 0), ("stub-v2", 1)):
+        db = str(tmp_path / f"ci-{candidate}.duckdb")
+        assert main(["--db", db, "import-evalset", out]) == 0
+        # Only the stub needs the logs: it answers by replaying them. Claude does not.
+        assert main(["--db", db, "ingest", str(tmp_path / "logs.jsonl")]) == 0
+        assert main(["--db", db, "score", "--model", "stub-v1",
+                     "--system-file", str(base_prompt)]) == 0
+        assert main(["--db", db, "score", "--model", candidate,
+                     "--system-file", str(base_prompt)]) == 0
+        report = tmp_path / f"report-{candidate}.md"
+        assert main(["--db", db, "compare", "--report", str(report)]) == expected
+        assert report.read_text(encoding="utf-8").startswith("# Regression report")
+    capsys.readouterr()

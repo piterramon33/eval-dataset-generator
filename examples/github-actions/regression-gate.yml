@@ -1,0 +1,118 @@
+# Example: block a pull request that makes the model's answers worse.
+#
+# This file is a template. GitHub only runs workflows under .github/workflows/,
+# so nothing here runs until you copy it there. Every run makes real, billed
+# Claude calls: two scoring runs (base version and pull request version), each
+# one model call and one judge call per case.
+#
+# What it does, in a fresh database on the runner:
+#   1. loads your reviewed eval set (a file made with `evalgen export`),
+#   2. scores the base branch's system prompt and the pull request's,
+#      with the same model, judge and cases,
+#   3. runs `evalgen compare` and fails the job if the pull request regressed.
+# Scoring both versions in the same job costs two runs, but it needs no stored
+# database, and the two runs always share the same cases and the same judge.
+#
+# Setup:
+#   - Commit your eval set (`evalgen export --out evals/evalset.jsonl`) and point
+#     EVALSET at it. A real eval set is built from user logs: check it holds no
+#     personal data before committing it. The sample set used below is synthetic.
+#   - Add the repository secret ANTHROPIC_API_KEY.
+#   - Pull requests from forks get no secrets, so the job is skipped for them.
+#
+# Exit codes of the gate step: 0 no regression, 1 regression (read the report),
+# 2 error (bad arguments, or the API could not be reached).
+#
+# Two limits to keep in mind:
+#   - Small sets are noisy. With 18 cases one flipped case moves the pass rate
+#     by 5.6 points, which already blocks with the default thresholds. Add
+#     `--min-significance 0.05` to block only on a significant drop; with 18 cases
+#     that takes at least 5 cases going from pass to fail.
+#   - The judge is an LLM. Read the uploaded report before trusting a red or
+#     green result, and validate the judge first (`evalgen judge-agreement`).
+
+name: eval regression gate
+
+on:
+  pull_request:
+    paths:
+      - examples/system_prompt.txt        # your app's system prompt
+      - examples/sample_evalset.jsonl     # your eval set
+  workflow_dispatch:                      # run by hand against the default branch
+
+permissions:
+  contents: read
+
+env:
+  EVALSET: examples/sample_evalset.jsonl
+  SYSTEM_FILE: examples/system_prompt.txt
+  BASE_MODEL: claude-haiku-5-5            # the model in production
+  CANDIDATE_MODEL: claude-haiku-5-5       # change it to test a model upgrade
+  JUDGE_MODEL: claude-opus-5-5
+  DB: evalgen-ci.duckdb                   # created fresh on the runner, never committed
+
+jobs:
+  gate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0                  # the base branch's prompt is read from git history
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # In your own repository, install the tool instead, e.g.
+      # pip install "git+https://github.com/<owner>/eval-dataset-generator"
+      - run: pip install -e .
+
+      - name: Get the base version's system prompt
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          base="${BASE_SHA:-origin/$DEFAULT_BRANCH}"
+          git show "$base:$SYSTEM_FILE" > "$RUNNER_TEMP/base_prompt.txt"
+
+      - name: Load the eval set
+        run: evalgen --db "$DB" import-evalset "$EVALSET"
+
+      - name: Score both versions
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # Score one version, then score again any case that failed with an API
+          # error: errors count as fails, so a network drop would look like a
+          # regression. `retry` exits 1 if cases still fail, which stops the job.
+          score() {
+            out=$(evalgen --db "$DB" score --llm claude --model "$1" \
+                  --judge-model "$JUDGE_MODEL" --system-file "$2")
+            echo "$out"
+            run=$(printf '%s\n' "$out" | sed -n 's/^run \([^:]*\):.*/\1/p')
+            evalgen --db "$DB" retry --llm claude --run "$run" \
+              --judge-model "$JUDGE_MODEL" --system-file "$2"
+          }
+          score "$BASE_MODEL" "$RUNNER_TEMP/base_prompt.txt"       # baseline first
+          score "$CANDIDATE_MODEL" "$SYSTEM_FILE"                  # then the candidate
+
+      - name: Regression gate
+        # compare's defaults are the run before the latest (baseline) and the
+        # latest (candidate), which is the order the scoring step used.
+        run: evalgen --db "$DB" compare --report "$RUNNER_TEMP/regression_report.md"
+
+      - name: Publish the report
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/regression_report.md" ]; then
+            cat "$RUNNER_TEMP/regression_report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-report
+          path: ${{ runner.temp }}/regression_report.md
+          if-no-files-found: ignore

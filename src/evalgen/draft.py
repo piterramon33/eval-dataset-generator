@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 from .cluster import select_candidates
-from .db import connect, scalar
+from .db import connect, init_db, scalar
 from .llm import LLM, LLMError
 from .models import EvalCase
 
@@ -148,3 +148,54 @@ def export_evalset(db_path: str | Path, out_path: str | Path) -> int:
             )
             fh.write(case.model_dump_json() + "\n")
     return len(cases)
+
+
+@dataclass
+class ImportReport:
+    imported: int = 0
+    skipped: int = 0  # case ids already in the database, left as they are
+
+
+def import_evalset(db_path: str | Path, path: str | Path) -> ImportReport:
+    """Load an exported eval set (JSONL of EvalCase) as approved cases.
+
+    This is the inverse of export_evalset, for a fresh database such as a CI job's:
+    the set is reviewed where it was exported, so it comes in approved. A case id
+    that is already in the database is skipped, never overwritten, so importing
+    cannot undo a review done here. Every line is validated before anything is
+    written; one bad line aborts the import.
+    """
+    cases: list[EvalCase] = []
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            case = EvalCase.model_validate_json(line)
+        except ValueError as exc:
+            raise ValueError(f"{path}, line {n}: not a valid eval case ({exc})") from exc
+        criteria = [c.strip() for c in case.grading_criteria if c.strip()]
+        if not case.expected_output.strip() or not criteria:
+            raise ValueError(f"{path}, line {n}: a case needs an expected output and a grading criterion")
+        cases.append(case.model_copy(update={"grading_criteria": criteria}))
+    if len({c.case_id for c in cases}) != len(cases):
+        raise ValueError(f"{path}: the same case_id appears more than once")
+
+    report = ImportReport()
+    init_db(db_path)  # the target is often a brand-new file
+    with connect(db_path) as con:
+        existing = {r[0] for r in con.execute("SELECT case_id FROM eval_cases").fetchall()}
+        new = [c for c in cases if c.case_id not in existing]
+        report.skipped = len(cases) - len(new)
+        if new:
+            con.executemany(
+                "INSERT INTO eval_cases (case_id, log_id, cluster_label, prompt, observed_response, "
+                "expected_output, grading_criteria, drafted_by, status, reviewer_notes, reviewed_at) "
+                "VALUES (?, '', ?, ?, '', ?, ?, 'imported', 'approved', ?, now())",
+                [
+                    [c.case_id, c.cluster_label, c.prompt, c.expected_output,
+                     json.dumps(c.grading_criteria), f"imported from {Path(path).name}"]
+                    for c in new
+                ],
+            )
+        report.imported = len(new)
+    return report

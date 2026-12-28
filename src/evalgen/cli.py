@@ -78,6 +78,15 @@ def cmd_export(args) -> int:
     return 0
 
 
+def cmd_import_evalset(args) -> int:
+    from .draft import import_evalset
+
+    report = import_evalset(args.db, args.path)
+    print(f"imported {report.imported} approved cases from {args.path}"
+          + (f", skipped {report.skipped} already here" if report.skipped else ""))
+    return 0
+
+
 def cmd_score(args) -> int:
     from .score import resume_batch, score_model, start_batch
 
@@ -297,6 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export", help="write the approved eval set as JSONL")
     p.add_argument("--out", default="evalset.jsonl")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("import-evalset", help="load an exported eval set as approved cases (e.g. in CI)")
+    p.add_argument("path")
+    p.set_defaults(func=cmd_import_evalset)
 
     p = sub.add_parser("score", help="04 score a model version against the eval set")
     p.add_argument("--model", required=True, help="model id under test")

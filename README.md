@@ -143,6 +143,18 @@ evalgen retry --run <run-id> --llm claude --system-file <same file as the run>
 
 The run keeps its id and every case that already has a score. A case that failed at the judge step is judged again on the output it already produced. Use the same judge and the same system prompt; the command checks both, the prompt against a SHA-256 stored with the run, and refuses a mismatch. If the run's judge read the context, the retry does too. Runs scored before the fingerprint existed have none, so their prompt cannot be checked. It exits 1 if any case still fails.
 
+### Running the gate in GitHub Actions
+
+[`examples/github-actions/regression-gate.yml`](examples/github-actions/regression-gate.yml) is a workflow to copy into `.github/workflows/`. On a pull request that changes the system prompt or the eval set, it:
+
+1. loads the reviewed eval set into a fresh database with `evalgen import-evalset` (the inverse of `evalgen export`, so commit the exported file),
+2. scores the base branch's system prompt and the pull request's, with the same model, judge and cases, and retries any case that failed with an API error,
+3. runs `evalgen compare`, fails the job on a regression, and publishes the report in the job summary and as an artifact.
+
+Scoring both versions in the same job costs two runs per pull request, but needs no stored database and guarantees both runs share the cases and the judge. It needs the `ANTHROPIC_API_KEY` repository secret, and skips pull requests from forks, which get no secrets. [`examples/sample_evalset.jsonl`](examples/sample_evalset.jsonl) is the synthetic 18-case set it points at; a real set comes from user logs, so check it for personal data before committing it.
+
+The same steps run offline in the test suite with the stub LLM. The workflow itself has not been run on GitHub with the real API.
+
 ## Validating the judge
 
 The regression gate is only as good as the judge behind it, so check the judge against a person before trusting it.

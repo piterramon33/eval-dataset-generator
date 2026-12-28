@@ -18,6 +18,10 @@ Done so far:
 - `evalgen score --batch` scores a run through two message batches at half the price;
   the batch ids are stored as they are created, so `evalgen resume-batch` picks up a
   stopped run instead of paying twice. Verified with a real 18-case run on 2026-12-26: same pass rate and mean score as the direct baseline.
+- `evalgen import-evalset` loads an exported eval set into a fresh database, and
+  `examples/github-actions/regression-gate.yml` uses it to score the base and the pull
+  request version in one job and block on a regression. Tested offline with the stub LLM;
+  the workflow itself has not run on GitHub with the real API.
 
 ## Next: smaller ideas, not scheduled
 
@@ -25,4 +29,3 @@ Done so far:
   little to check. The drafting prompt could be pushed harder for case-specific criteria, and the
   review screen could flag cases that only have the generic pair.
 - Cluster with embeddings instead of TF-IDF, which groups paraphrases poorly (see `cluster.py`).
-- An example GitHub Actions workflow that runs `evalgen compare` and blocks a release on exit 1.
