@@ -25,7 +25,8 @@ Done so far:
 
 ## Next: smaller ideas, not scheduled
 
-- Per-case grading criteria. Most cases share the same two generic criteria, which give the judge
-  little to check. The drafting prompt could be pushed harder for case-specific criteria, and the
-  review screen could flag cases that only have the generic pair.
+- Per-case grading criteria from the start. The 18 sample cases now each have their own,
+  written by hand on 2026-12-28, but the drafting prompt still tends to produce the same two
+  generic criteria. It could be pushed harder for case-specific ones, and the review screen could
+  flag cases that only have the generic pair.
 - Cluster with embeddings instead of TF-IDF, which groups paraphrases poorly (see `cluster.py`).
