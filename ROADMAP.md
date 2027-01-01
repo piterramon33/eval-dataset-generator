@@ -22,11 +22,12 @@ Done so far:
   `examples/github-actions/regression-gate.yml` uses it to score the base and the pull
   request version in one job and block on a regression. Tested offline with the stub LLM;
   the workflow itself has not run on GitHub with the real API.
+- Every case has its own grading criteria. The sample cases were drafted by the offline stub,
+  which always writes the same two generic criteria, so on 2026-12-28 they were rewritten by
+  hand. A test on 2026-12-31 drafted 5 cases from the sample logs with `claude-opus-5-5`: all
+  had 4 or 5 case-specific, checkable criteria and flagged the facts a reviewer should confirm,
+  so the drafting prompt needed no change.
 
 ## Next: smaller ideas, not scheduled
 
-- Per-case grading criteria from the start. The 18 sample cases now each have their own,
-  written by hand on 2026-12-28, but the drafting prompt still tends to produce the same two
-  generic criteria. It could be pushed harder for case-specific ones, and the review screen could
-  flag cases that only have the generic pair.
 - Cluster with embeddings instead of TF-IDF, which groups paraphrases poorly (see `cluster.py`).
