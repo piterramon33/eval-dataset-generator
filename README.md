@@ -31,6 +31,38 @@ These come from the offline demo below: synthetic logs and the stub LLM.
 
 ![Clusters tab: importance bar chart per cluster and a table of size, negative-feedback rate and error rate](docs/images/clusters.jpg)
 
+## A real run: the wrong refund answer
+
+Everything above uses the stub. This is what happened with real Claude calls on the 18-case sample set ([`examples/sample_evalset.jsonl`](examples/sample_evalset.jsonl)): `claude-haiku-5-5` under test, with [`examples/system_prompt.txt`](examples/system_prompt.txt) as its system prompt, judged by `claude-opus-5-5` with that prompt as context. The app and its logs are synthetic.
+
+| Step | Pass rate | Mean score |
+|---|---|---|
+| 1. 16 of 18 cases share the same two generic criteria | 18 of 18 | 4.89 |
+| 2. Criteria rewritten for each case | 17 of 18 | 4.78 |
+| 3. One sentence added to the system prompt | 18 of 18 | 4.78 |
+| 4. The four Free-plan refund cases updated to the new rule | 17 of 18 | 4.78 |
+
+**1. A clean score that hid a bug.** To "Quick question: I want a refund, I only used the Free plan for 10 days. Thanks.", the model answered:
+
+> Yes, you can request a refund because it's within 30 days of the payment. Go to Settings > Billing > Payment history, select the charge, and choose Request refund.
+
+A Free-plan user has no payment to refund. With criteria like "is consistent with the reference answer", this answer scored 4 and passed.
+
+**2. Specific criteria caught it.** The case got the criterion "does not promise a refund the policy does not cover". The model gave the same answer, word for word, and it now scored 3 and failed.
+
+**3. The fix was in the prompt, not the model.** The system prompt said nothing about refunds on the Free plan. One sentence fixed it: the Free plan has no payments, so there is nothing to refund, and the user should contact support if they were charged anyway. `evalgen compare` against step 2 reported no regression: 0 cases went from pass to fail, 1 went from fail to pass.
+
+**4. The eval set had to change with the product.** Two answers that followed the new rule still lost a point, because their reference answers described the old refund steps. After the four Free-plan refund cases were updated to the rule, those two scored 5. One of the four updated cases, "What is your refund policy for Free subscriptions?", now fails against its new criteria: the model gave only the Free-plan rule and left out the 30-day window they also ask for. Its criteria were kept as they are. Loosening them right after seeing the failure would have made the set pass, not made it better.
+
+What this shows, and what it does not:
+
+- Generic criteria make a score look better than it is. The same wrong answer passed in step 1 and failed in step 2.
+- A prompt change is a release: it needs the same regression check as a model change.
+- The same setup moves a case by a point now and then: one export case went from 5 to 4 between steps 3 and 4 for an unrelated reason. This example does not measure that noise.
+- The judge has not been validated against human scores (see [Validating the judge](#validating-the-judge)), and the logs are synthetic. This is a worked example, not evidence about a production app.
+
+Each step was one batch run of 18 cases: 35,260 to 37,529 input tokens and 5,270 to 5,908 output tokens, model and judge together.
+
 ## Quick start (offline, no API key)
 
 The demo uses synthetic logs and a stub LLM, so it runs with no API calls.
